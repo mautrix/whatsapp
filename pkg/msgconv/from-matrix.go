@@ -55,6 +55,7 @@ import (
 
 func (mc *MessageConverter) generateContextInfo(
 	ctx context.Context,
+	userLogin *bridgev2.UserLogin,
 	replyTo *database.Message,
 	relatesTo *event.RelatesTo,
 	portal *bridgev2.Portal,
@@ -67,7 +68,7 @@ func (mc *MessageConverter) generateContextInfo(
 		if err == nil {
 			contextInfo.StanzaID = proto.String(msgID.ID)
 			contextInfo.Participant = proto.String(msgID.Sender.String())
-			contextInfo.QuotedMessage = mc.getQuotedMessage(ctx, replyTo, relatesTo, portal)
+			contextInfo.QuotedMessage = mc.getQuotedMessage(ctx, replyTo, relatesTo, portal, userLogin)
 			contextInfo.QuotedType = waE2E.ContextInfo_EXPLICIT.Enum()
 		} else {
 			zerolog.Ctx(ctx).Warn().Err(err).
@@ -120,7 +121,13 @@ func roomMentionToWhatsApp(text string, contextInfo *waE2E.ContextInfo) string {
 	return roomMentionRegex.ReplaceAllString(text, "${1}@all${2}")
 }
 
-func (mc *MessageConverter) getQuotedMessage(ctx context.Context, replyTo *database.Message, relatesTo *event.RelatesTo, portal *bridgev2.Portal) *waE2E.Message {
+func (mc *MessageConverter) getQuotedMessage(
+	ctx context.Context,
+	replyTo *database.Message,
+	relatesTo *event.RelatesTo,
+	portal *bridgev2.Portal,
+	userLogin *bridgev2.UserLogin,
+) *waE2E.Message {
 	log := zerolog.Ctx(ctx).With().Stringer("reply_to_event_id", replyTo.MXID).Logger()
 	if relatesTo.GetReplyTo() == replyTo.MXID && len(relatesTo.InReplyTo.BeeperQuote) > 0 {
 		var content event.MessageEventContent
@@ -130,8 +137,10 @@ func (mc *MessageConverter) getQuotedMessage(ctx context.Context, replyTo *datab
 			return mc.convertQuote(ctx, content)
 		}
 	}
-	evt, err := mc.Bridge.Bot.GetEvent(ctx, portal.MXID, replyTo.MXID)
-	if err != nil {
+	intent := userLogin.User.DoublePuppet(ctx)
+	if intent == nil {
+		// double puppeting not set up
+	} else if evt, err := intent.GetEvent(ctx, portal.MXID, replyTo.MXID); err != nil {
 		log.Debug().Err(err).Msg("Failed to fetch quoted event")
 	} else if evt == nil {
 		log.Debug().Msg("Quoted event not found")
@@ -154,6 +163,7 @@ func (mc *MessageConverter) convertQuote(ctx context.Context, content event.Mess
 func (mc *MessageConverter) ToWhatsApp(
 	ctx context.Context,
 	client *whatsmeow.Client,
+	userLogin *bridgev2.UserLogin,
 	evt *event.Event,
 	content *event.MessageEventContent,
 	replyTo,
@@ -168,7 +178,7 @@ func (mc *MessageConverter) ToWhatsApp(
 	}
 
 	message := &waE2E.Message{}
-	contextInfo := mc.generateContextInfo(ctx, replyTo, content.RelatesTo, portal, content.BeeperDisappearingTimer, mc.allowRoomMention(ctx, portal, origSender, content.Mentions))
+	contextInfo := mc.generateContextInfo(ctx, userLogin, replyTo, content.RelatesTo, portal, content.BeeperDisappearingTimer, mc.allowRoomMention(ctx, portal, origSender, content.Mentions))
 
 	switch content.MsgType {
 	case event.MsgText, event.MsgNotice, event.MsgEmote:
