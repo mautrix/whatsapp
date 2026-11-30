@@ -57,7 +57,6 @@ const (
 	WAStreamError      status.BridgeStateErrorCode = "wa-stream-error"
 	WAClientOutdated   status.BridgeStateErrorCode = "wa-client-outdated"
 	WATemporaryBan     status.BridgeStateErrorCode = "wa-temporary-ban"
-	WAAppStateReset    status.BridgeStateErrorCode = "wa-app-state-reset"
 )
 
 func init() {
@@ -74,7 +73,6 @@ func init() {
 		WADisconnected:     "Disconnected from WhatsApp. Trying to reconnect.",
 		WAClientOutdated:   "Connect failure: 405 client outdated. Bridge must be updated.",
 		WAStreamReplaced:   "Stream replaced: the bridge was started in another location.",
-		WAAppStateReset:    "Your chat settings couldn't be synced from your phone, so the bridge asked WhatsApp to reset them, which logs out all linked devices. Relogin to continue using the bridge.",
 	})
 }
 
@@ -232,17 +230,7 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		wa.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
 		wa.notifyOfflineSyncWaiter(nil)
 	case *events.LoggedOut:
-		if !wa.appStateResetSent.Load() {
-			errorCode := WAUnknownLogout
-			if evt.Reason == events.ConnectFailureLoggedOut {
-				errorCode = WALoggedOut
-			} else if evt.Reason == events.ConnectFailureMainDeviceGone {
-				errorCode = WAMainDeviceGone
-			}
-			wa.handleWALogout(ctx, errorCode)
-		} else if wa.appStateResetLoggedOut.CompareAndSwap(false, true) {
-			wa.handleWALogout(ctx, WAAppStateReset)
-		}
+		wa.handleWALogout(ctx, evt.Reason, evt.OnConnect)
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("logged out: %s", evt.Reason))
 	case *events.Disconnected:
 		// Don't send the normal transient disconnect state if we're already in a different transient disconnect state.
@@ -636,7 +624,13 @@ func (wa *WhatsAppClient) handleWAChatPresence(ctx context.Context, evt *events.
 	})
 }
 
-func (wa *WhatsAppClient) handleWALogout(ctx context.Context, errorCode status.BridgeStateErrorCode) {
+func (wa *WhatsAppClient) handleWALogout(ctx context.Context, reason events.ConnectFailureReason, onConnect bool) {
+	errorCode := WAUnknownLogout
+	if reason == events.ConnectFailureLoggedOut {
+		errorCode = WALoggedOut
+	} else if reason == events.ConnectFailureMainDeviceGone {
+		errorCode = WAMainDeviceGone
+	}
 	wa.Disconnect()
 	wa.Client = nil
 	wa.JID = types.EmptyJID
@@ -1063,7 +1057,7 @@ func (wa *WhatsAppClient) handleWAAppStateSyncError(ctx context.Context, evt *ev
 		}()
 		return
 	}
-	if cli := wa.Client; cli != nil && !lastRecovery.IsZero() && meta.PhoneLastSeen.After(lastRecovery) && isFatalAppStateError(evt.Error) {
+	if cli := wa.Client; cli != nil && wa.Main.Config.ResetUnrecoverableAppState && !lastRecovery.IsZero() && meta.PhoneLastSeen.After(lastRecovery) && isFatalAppStateError(evt.Error) {
 		if wa.appStateResetSent.Swap(true) {
 			return
 		}
@@ -1075,7 +1069,15 @@ func (wa *WhatsAppClient) handleWAAppStateSyncError(ctx context.Context, evt *ev
 		wa.UserLogin.TrackAnalytics("WhatsApp Appstate Fatal Exception", map[string]any{
 			"patch_name": evt.Name,
 		})
-		go wa.resetAppState(ctx, cli, evt.Name)
+		go func() {
+			_, err := cli.SendPeerMessage(ctx, whatsmeow.BuildFatalAppStateExceptionNotification(evt.Name))
+			if err != nil {
+				log.Err(err).Msg("Failed to send app state fatal exception notification")
+				wa.appStateResetSent.Store(false)
+			} else {
+				log.Info().Msg("Sent app state fatal exception notification")
+			}
+		}()
 		return
 	}
 	log.Info().
@@ -1128,30 +1130,6 @@ func isFatalAppStateError(err error) bool {
 		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
 		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
 		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
-}
-
-func (wa *WhatsAppClient) resetAppState(ctx context.Context, cli *whatsmeow.Client, name appstate.WAPatchName) {
-	log := zerolog.Ctx(ctx)
-	_, err := cli.SendPeerMessage(ctx, whatsmeow.BuildFatalAppStateExceptionNotification(name))
-	if err != nil {
-		log.Err(err).Msg("Failed to send app state fatal exception notification")
-		wa.appStateResetSent.Store(false)
-		return
-	}
-	log.Info().Msg("Sent app state fatal exception notification, logging out")
-	time.Sleep(5 * time.Second)
-	if !wa.appStateResetLoggedOut.CompareAndSwap(false, true) {
-		return
-	}
-	err = cli.Logout(ctx)
-	if err != nil {
-		log.Err(err).Msg("Failed to log out after app state fatal exception notification")
-		err = cli.Store.Delete(ctx)
-		if err != nil {
-			log.Err(err).Msg("Failed to delete device store after app state fatal exception notification")
-		}
-	}
-	wa.handleWALogout(ctx, WAAppStateReset)
 }
 
 func (wa *WhatsAppClient) resyncBlocklist(ctx context.Context) func() bool {

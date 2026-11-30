@@ -71,6 +71,11 @@ max_member_sync: -1
 # Lazily load avatars using direct media?
 # Global direct media must be enabled for this.
 lazy_avatars: false
+# If an app state collection (mutes, pins, archives, etc) is corrupted (LTHash/MAC mismatch or snapshot
+# download failing with 403/404/410) and the phone doesn't answer the recovery request, should the bridge
+# ask the phone to reset the collection? This is very destructive: if the phone accepts the request,
+# it will log out all linked devices, including the bridge.
+reset_unrecoverable_app_state: false
 
 # Settings for converting animated stickers.
 animated_sticker:
