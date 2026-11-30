@@ -34,6 +34,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
+	"maunium.net/go/mautrix/event"
 
 	"go.mau.fi/mautrix-whatsapp/pkg/connector/wadb"
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
@@ -599,8 +600,8 @@ func (wa *WhatsAppClient) FetchMessages(ctx context.Context, params bridgev2.Fet
 	if portalJID.Server == types.DefaultUserServer {
 		zerolog.Ctx(ctx).Warn().Stringer("portal_jid", portalJID).Msg("FetchMessages called for phone number portal")
 	}
-	if history, ok := params.BundledData.(*waGroupHistory.GroupHistory); ok && params.Forward {
-		return wa.convertHistorySyncMessages(ctx, params.Portal, portalJID, history.GetMessages(), false, false, false)
+	if bundle, ok := params.BundledData.(*historyBundle); ok && params.Forward {
+		return wa.convertHistoryBundle(ctx, params.Portal, portalJID, bundle)
 	}
 	var markRead bool
 	var startTime, endTime *time.Time
@@ -1001,7 +1002,37 @@ func isHistoryHDChild(evt *events.Message) bool {
 	return pairedType == waE2E.ContextInfo_HD_IMAGE_CHILD || pairedType == waE2E.ContextInfo_HD_VIDEO_CHILD
 }
 
-const maxHistoryBundleSize = 64 * 1024 * 1024
+type historyBundle struct {
+	History *waGroupHistory.GroupHistory
+	Sharer  types.JID
+}
+
+func (wa *WhatsAppClient) convertHistoryBundle(ctx context.Context, portal *bridgev2.Portal, portalJID types.JID, bundle *historyBundle) (*bridgev2.FetchMessagesResponse, error) {
+	resp, err := wa.convertHistorySyncMessages(ctx, portal, portalJID, bundle.History.GetMessages(), false, false, false)
+	if err != nil {
+		return nil, err
+	}
+	sharer := wa.makeEventSender(ctx, bundle.Sharer)
+	for _, msg := range resp.Messages {
+		ghost, err := wa.Main.Bridge.GetGhostByID(ctx, msg.Sender.Sender)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get ghost for per-message profile: %w", err)
+		}
+		for _, part := range msg.Parts {
+			if part.Content == nil {
+				continue
+			}
+			part.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
+				ID:          string(ghost.ID),
+				Displayname: ghost.Name,
+				AvatarURL:   &ghost.AvatarMXC,
+			}
+			part.Content.AddPerMessageProfileFallback()
+		}
+		msg.Sender = sharer
+	}
+	return resp, nil
+}
 
 func (wa *WhatsAppClient) handleMessageHistoryBundle(ctx context.Context, info types.MessageInfo, bundle *waE2E.MessageHistoryBundle) {
 	log := zerolog.Ctx(ctx).With().
@@ -1019,20 +1050,14 @@ func (wa *WhatsAppClient) handleMessageHistoryBundle(ctx context.Context, info t
 		log.Debug().Msg("Ignoring message history bundle that isn't for us")
 		return
 	}
-	data, err := wa.Client.DownloadMediaWithPath(
-		ctx, bundle.GetDirectPath(), bundle.GetFileEncSHA256(), bundle.GetFileSHA256(), bundle.GetMediaKey(),
-		"Group History", "group-history", false,
-	)
+	data, err := wa.Client.Download(ctx, bundle)
 	if err != nil {
 		log.Err(err).Msg("Failed to download message history bundle")
 		return
 	}
 	reader, err := zlib.NewReader(bytes.NewReader(data))
 	if err == nil {
-		data, err = io.ReadAll(io.LimitReader(reader, maxHistoryBundleSize+1))
-		if err == nil && len(data) > maxHistoryBundleSize {
-			err = fmt.Errorf("decompressed size exceeds %d bytes", maxHistoryBundleSize)
-		}
+		data, err = io.ReadAll(reader)
 	}
 	if err != nil {
 		log.Err(err).Msg("Failed to decompress message history bundle")
@@ -1070,10 +1095,6 @@ func (wa *WhatsAppClient) handleMessageHistoryBundle(ctx context.Context, info t
 			}
 		}
 	}
-	slices.SortStableFunc(history.Messages, func(a, b *waWeb.WebMessageInfo) int {
-		return cmp.Compare(a.GetMessageTimestamp(), b.GetMessageTimestamp())
-	})
-	slices.Reverse(history.Messages)
 	log.Debug().Int("message_count", len(history.Messages)).Msg("Received message history bundle")
 	wa.UserLogin.QueueRemoteEvent(&simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
@@ -1087,7 +1108,7 @@ func (wa *WhatsAppClient) handleMessageHistoryBundle(ctx context.Context, info t
 		CheckNeedsBackfillFunc: func(ctx context.Context, latestMessage *database.Message) (bool, error) {
 			return true, nil
 		},
-		BundledBackfillData: &history,
+		BundledBackfillData: &historyBundle{History: &history, Sharer: info.Sender},
 	})
 }
 
