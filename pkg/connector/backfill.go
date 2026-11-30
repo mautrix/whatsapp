@@ -1021,6 +1021,7 @@ func (wa *WhatsAppClient) convertHistoryBundle(ctx context.Context, portal *brid
 		if err != nil {
 			return nil, fmt.Errorf("failed to get ghost for per-message profile: %w", err)
 		}
+		ghost.UpdateInfoIfNecessary(ctx, wa.UserLogin, bridgev2.RemoteEventBackfill)
 		for _, part := range msg.Parts {
 			if part.Content == nil {
 				continue
