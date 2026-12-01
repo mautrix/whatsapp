@@ -1010,6 +1010,26 @@ type historyBundle struct {
 	Sharer  types.JID
 }
 
+func (wa *WhatsAppClient) addHistoryBundleProfile(ctx context.Context, author networkid.UserID, cm *bridgev2.ConvertedMessage) error {
+	ghost, err := wa.Main.Bridge.GetGhostByID(ctx, author)
+	if err != nil {
+		return fmt.Errorf("failed to get ghost for per-message profile: %w", err)
+	}
+	ghost.UpdateInfoIfNecessary(ctx, wa.UserLogin, bridgev2.RemoteEventBackfill)
+	for _, part := range cm.Parts {
+		if part.Content == nil {
+			continue
+		}
+		part.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
+			ID:          string(ghost.ID),
+			Displayname: ghost.Name,
+			AvatarURL:   &ghost.AvatarMXC,
+		}
+		part.Content.AddPerMessageProfileFallback()
+	}
+	return nil
+}
+
 func (wa *WhatsAppClient) convertHistoryBundle(ctx context.Context, portal *bridgev2.Portal, portalJID types.JID, bundle *historyBundle) (*bridgev2.FetchMessagesResponse, error) {
 	resp, err := wa.convertHistorySyncMessages(ctx, portal, portalJID, bundle.History.GetMessages(), false, false, false)
 	if err != nil {
@@ -1017,21 +1037,15 @@ func (wa *WhatsAppClient) convertHistoryBundle(ctx context.Context, portal *brid
 	}
 	sharer := wa.makeEventSender(ctx, bundle.Sharer)
 	for _, msg := range resp.Messages {
-		ghost, err := wa.Main.Bridge.GetGhostByID(ctx, msg.Sender.Sender)
+		err = wa.addHistoryBundleProfile(ctx, msg.Sender.Sender, msg.ConvertedMessage)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get ghost for per-message profile: %w", err)
+			return nil, err
 		}
-		ghost.UpdateInfoIfNecessary(ctx, wa.UserLogin, bridgev2.RemoteEventBackfill)
 		for _, part := range msg.Parts {
-			if part.Content == nil {
-				continue
+			if part.DBMetadata == nil {
+				part.DBMetadata = &waid.MessageMetadata{}
 			}
-			part.Content.BeeperPerMessageProfile = &event.BeeperPerMessageProfile{
-				ID:          string(ghost.ID),
-				Displayname: ghost.Name,
-				AvatarURL:   &ghost.AvatarMXC,
-			}
-			part.Content.AddPerMessageProfileFallback()
+			part.DBMetadata.(*waid.MessageMetadata).FromHistoryBundle = true
 		}
 		msg.Sender = sharer
 	}
