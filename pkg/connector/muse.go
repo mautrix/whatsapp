@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"slices"
@@ -21,7 +22,6 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 	"maunium.net/go/mautrix/bridgev2"
-	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
@@ -268,9 +268,15 @@ func (wa *WhatsAppClient) handleMuseApproval(ctx context.Context, data json.RawM
 		Summary:  strings.TrimSpace(record.Display.PurposeSummary),
 	}
 	for _, opt := range record.DecisionOptions {
-		if kind := strings.TrimSpace(opt.Kind); kind != "" {
-			meta.Options = append(meta.Options, kind)
+		kind := strings.TrimSpace(opt.Kind)
+		if !slices.Contains(museApprovalDecisions, kind) || slices.ContainsFunc(meta.Options, func(o waid.MuseApprovalOption) bool { return o.Kind == kind }) {
+			continue
 		}
+		label := strings.Join(strings.Fields(opt.LabelText), " ")
+		if label == "" {
+			label = museApprovalLabels[kind]
+		}
+		meta.Options = append(meta.Options, waid.MuseApprovalOption{Kind: kind, Label: label})
 	}
 	evt := &simplevent.Message[*waid.MuseApprovalMeta]{
 		EventMeta: simplevent.EventMeta{
@@ -287,28 +293,30 @@ func (wa *WhatsAppClient) handleMuseApproval(ctx context.Context, data json.RawM
 		evt.Type = bridgev2.RemoteEventEdit
 		evt.TargetMessage = evt.ID
 		evt.ConvertEditFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data *waid.MuseApprovalMeta) (*bridgev2.ConvertedEdit, error) {
-			msgMeta := existing[0].Metadata.(*waid.MessageMetadata)
-			if prev := msgMeta.MuseApproval; prev != nil {
-				if data.Question == "" {
-					data.Question = prev.Question
-				}
-				if data.Summary == "" {
-					data.Summary = prev.Summary
-				}
+			if slices.ContainsFunc(existing, func(part *database.Message) bool { return part.PartID == museApprovalEndPart }) {
+				return nil, bridgev2.ErrIgnoringRemoteEvent
 			}
-			data.Options = nil
-			data.Resolved = true
-			msgMeta.MuseApproval = data
+			text := museApprovalResolutionText(resolution)
 			return &bridgev2.ConvertedEdit{
-				ModifiedParts: []*bridgev2.ConvertedEditPart{{
-					Part:    existing[0],
-					Type:    event.EventMessage,
-					Content: museApprovalContent(portal, data, museApprovalResolutionText(resolution)),
-				}},
+				AddedParts: &bridgev2.ConvertedMessage{
+					Parts: []*bridgev2.ConvertedMessagePart{{
+						ID:   museApprovalEndPart,
+						Type: event.EventUnstablePollEnd,
+						Content: &event.MessageEventContent{
+							MsgType:   event.MsgNotice,
+							Body:      text,
+							RelatesTo: &event.RelatesTo{Type: event.RelReference, EventID: existing[0].MXID},
+						},
+						Extra: map[string]any{
+							"org.matrix.msc3381.poll.end": map[string]any{},
+							"org.matrix.msc1767.text":     text,
+						},
+					}},
+				},
 			}, nil
 		}
-	} else if len(meta.Options) == 0 {
-		log.Debug().Msg("Ignoring Muse approval record without decision options")
+	} else if !slices.ContainsFunc(meta.Options, func(o waid.MuseApprovalOption) bool { return o.Kind == "deny" }) || len(meta.Options) < 2 {
+		log.Debug().Msg("Ignoring Muse approval record without an allow and a deny option")
 		return true
 	} else if record.RequestExpiresAtMS > 0 && time.UnixMilli(record.RequestExpiresAtMS).Before(time.Now()) {
 		log.Debug().Msg("Ignoring expired Muse approval record")
@@ -320,16 +328,27 @@ func (wa *WhatsAppClient) handleMuseApproval(ctx context.Context, data json.RawM
 	return wa.UserLogin.QueueRemoteEvent(evt).Success
 }
 
+const museApprovalEndPart networkid.PartID = "end"
+
+var museApprovalDecisions = []string{"allow_once", "allow_session", "allow_today", "deny"}
+
+var museApprovalLabels = map[string]string{
+	"allow_once":    "Allow once",
+	"allow_session": "Allow for this session",
+	"allow_today":   "Allow for today",
+	"deny":          "Deny",
+}
+
 func museApprovalResolutionText(resolution string) string {
 	switch strings.ToLower(resolution) {
 	case "allow", "allowed", "allow_once", "allow_session", "allow_today", "allow_always", "approve", "approved":
-		return "Allowed."
+		return "This request was allowed."
 	case "deny", "denied", "deny_always", "reject", "rejected", "decline", "declined":
-		return "Denied."
+		return "This request was denied."
 	case "expired", "timeout", "timed_out":
 		return "This request expired."
 	default:
-		return "No longer waiting for approval."
+		return "This request is no longer waiting for approval."
 	}
 }
 
@@ -340,34 +359,33 @@ func museApprovalQuestion(record *museApprovalRecord) string {
 	return strings.TrimSpace(record.Display.SummaryTitle)
 }
 
-func museApprovalContent(portal *bridgev2.Portal, meta *waid.MuseApprovalMeta, footer string) *event.MessageEventContent {
-	lines := make([]string, 0, 3)
+func convertMuseApproval(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, meta *waid.MuseApprovalMeta) (*bridgev2.ConvertedMessage, error) {
+	question := "Muse is asking for your approval."
 	if meta.Question != "" {
-		assistant := portal.Name
-		if assistant == "" {
-			assistant = "Muse"
-		}
-		lines = append(lines, strings.ReplaceAll(meta.Question, "{assistant}", assistant))
-	} else {
-		lines = append(lines, "Muse is asking for your approval.")
+		question = strings.ReplaceAll(meta.Question, "{assistant}", cmp.Or(portal.Name, "Muse"))
 	}
 	if meta.Summary != "" {
-		lines = append(lines, meta.Summary)
+		question += "\n" + meta.Summary
 	}
-	lines = append(lines, footer)
-	return &event.MessageEventContent{
-		MsgType: event.MsgNotice,
-		Body:    strings.Join(lines, "\n\n"),
+	body := question + "\n"
+	answers := make([]map[string]any, len(meta.Options))
+	for i, option := range meta.Options {
+		body += fmt.Sprintf("\n%d. %s", i+1, option.Label)
+		answers[i] = map[string]any{"id": option.Kind, "org.matrix.msc1767.text": option.Label}
 	}
-}
-
-func convertMuseApproval(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, meta *waid.MuseApprovalMeta) (*bridgev2.ConvertedMessage, error) {
-	prefix := portal.Bridge.Config.CommandPrefix
-	footer := fmt.Sprintf("Reply to this message with %s approval-allow or %s approval-deny, or use the WhatsApp app.", prefix, prefix)
+	body += "\n\nVote in this poll, or use the WhatsApp app."
 	return &bridgev2.ConvertedMessage{
 		Parts: []*bridgev2.ConvertedMessagePart{{
-			Type:       event.EventMessage,
-			Content:    museApprovalContent(portal, meta, footer),
+			Type:    event.EventUnstablePollStart,
+			Content: &event.MessageEventContent{MsgType: event.MsgText, Body: body},
+			Extra: map[string]any{
+				"org.matrix.msc3381.poll.start": map[string]any{
+					"kind":           "org.matrix.msc3381.poll.disclosed",
+					"max_selections": 1,
+					"question":       map[string]any{"org.matrix.msc1767.text": question},
+					"answers":        answers,
+				},
+			},
 			DBMetadata: &waid.MessageMetadata{MuseApproval: meta},
 		}},
 	}, nil
@@ -433,68 +451,36 @@ func (wa *WhatsAppClient) decideMuseApproval(ctx context.Context, approvalID, de
 	}
 }
 
-var cmdMuseApprovalAllow = &commands.FullHandler{
-	Func: fnMuseApproval,
-	Name: "approval-allow",
-	Help: commands.HelpMeta{
-		Section:     commands.HelpSectionChats,
-		Description: "Allow a pending Muse request. This can only be used in reply to a Muse approval message.",
-	},
-	RequiresLogin:  true,
-	RequiresPortal: true,
+func museVoteError(message string, reason event.MessageStatusReason) error {
+	return bridgev2.WrapErrorInStatus(errors.New(message)).WithErrorAsMessage().WithIsCertain(true).WithSendNotice(true).WithErrorReason(reason).WithStatus(event.MessageStatusFail)
 }
 
-var cmdMuseApprovalDeny = &commands.FullHandler{
-	Func: fnMuseApproval,
-	Name: "approval-deny",
-	Help: commands.HelpMeta{
-		Section:     commands.HelpSectionChats,
-		Description: "Deny a pending Muse request. This can only be used in reply to a Muse approval message.",
-	},
-	RequiresLogin:  true,
-	RequiresPortal: true,
-}
-
-func museDecisionKind(options []string, allow bool) string {
-	if !allow {
-		if slices.Contains(options, "deny") {
-			return "deny"
-		}
-		return ""
+func (wa *WhatsAppClient) handleMuseApprovalVote(ctx context.Context, msg *bridgev2.MatrixPollVote, meta *waid.MuseApprovalMeta) (*bridgev2.MatrixMessageResponse, error) {
+	answers := msg.Content.Response.Answers
+	if len(answers) == 0 {
+		return nil, museVoteError("Muse approvals can't be withdrawn", event.MessageStatusUnsupported)
 	}
-	for _, kind := range []string{"allow_once", "allow"} {
-		if slices.Contains(options, kind) {
-			return kind
-		}
+	i := slices.IndexFunc(meta.Options, func(o waid.MuseApprovalOption) bool { return o.Kind == answers[0] })
+	if len(answers) != 1 || i < 0 {
+		return nil, museVoteError("choose one of the options in this poll", event.MessageStatusUnsupported)
 	}
-	return ""
-}
-
-func fnMuseApproval(ce *commands.Event) {
-	allow := ce.Command == "approval-allow"
-	if len(ce.ReplyTo) == 0 {
-		ce.Reply("Reply to a Muse approval message when using this command.")
-	} else if message, err := ce.Bridge.DB.Message.GetPartByMXID(ce.Ctx, ce.ReplyTo); err != nil {
-		ce.Log.Err(err).Stringer("reply_to_mxid", ce.ReplyTo).Msg("Failed to get reply target event for Muse approval command")
-		ce.Reply("Failed to get reply event")
-	} else if message == nil || message.Room != ce.Portal.PortalKey {
-		ce.Reply("Reply event not found")
-	} else if meta := message.Metadata.(*waid.MessageMetadata).MuseApproval; meta == nil {
-		ce.Reply("That doesn't look like a Muse approval message.")
-	} else if meta.Resolved {
-		ce.Reply("This request has already been decided.")
-	} else if kind := museDecisionKind(meta.Options, allow); kind == "" {
-		ce.Reply("Muse doesn't offer that choice for this request. Use the WhatsApp app instead.")
-	} else if login := ce.Bridge.GetCachedUserLoginByID(ce.Portal.Receiver); login == nil || login.UserMXID != ce.User.MXID {
-		ce.Reply("Login not found")
-	} else if !login.Client.IsLoggedIn() {
-		ce.Reply("Not logged in")
-	} else if err = login.Client.(*WhatsAppClient).decideMuseApproval(ce.Ctx, meta.ID, kind); err != nil {
-		ce.Log.Err(err).Str("approval_id", meta.ID).Str("decision", kind).Msg("Failed to send Muse approval decision")
-		ce.Reply("Couldn't send the decision: %v. Use the WhatsApp app instead.", err)
-	} else {
-		ce.React("✅")
+	parts, err := wa.Main.Bridge.DB.Message.GetAllPartsByID(ctx, msg.Portal.Receiver, msg.VoteTo.ID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get approval poll parts: %w", err)
+	} else if slices.ContainsFunc(parts, func(part *database.Message) bool { return part.PartID == museApprovalEndPart }) {
+		return nil, museVoteError("this request has already been decided", event.MessageStatusUnsupported)
 	}
+	decision := meta.Options[i].Kind
+	if err = wa.decideMuseApproval(ctx, meta.ID, decision); err != nil {
+		zerolog.Ctx(ctx).Err(err).Str("approval_id", meta.ID).Str("decision", decision).Msg("Failed to send Muse approval decision")
+		return nil, bridgev2.WrapErrorInStatus(err).WithErrorAsMessage().WithSendNotice(true).WithErrorReason(event.MessageStatusNetworkError).WithStatus(event.MessageStatusRetriable)
+	}
+	return &bridgev2.MatrixMessageResponse{
+		DB: &database.Message{
+			ID:       waid.MakeFakeMessageID(types.MuseJID, wa.JID, "approval-vote-"+string(msg.Event.ID)),
+			SenderID: waid.MakeUserID(wa.JID),
+		},
+	}, nil
 }
 
 func (wa *WhatsAppClient) museAvatar(image museImage) *bridgev2.Avatar {

@@ -83,11 +83,15 @@ const (
 )
 
 type MuseApprovalMeta struct {
-	ID       string   `json:"id"`
-	Question string   `json:"question,omitempty"`
-	Summary  string   `json:"summary,omitempty"`
-	Options  []string `json:"options,omitempty"`
-	Resolved bool     `json:"resolved,omitzero"`
+	ID       string               `json:"id"`
+	Question string               `json:"question,omitempty"`
+	Summary  string               `json:"summary,omitempty"`
+	Options  []MuseApprovalOption `json:"options,omitempty"`
+}
+
+type MuseApprovalOption struct {
+	Kind  string `json:"kind"`
+	Label string `json:"label"`
 }
 
 type GroupInviteMeta struct {
