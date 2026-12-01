@@ -227,24 +227,16 @@ func (wa *WhatsAppClient) handleMuseIdentity(ctx context.Context, data json.RawM
 
 func (wa *WhatsAppClient) handleMuseApproval(ctx context.Context, data json.RawMessage, tsMS int64) bool {
 	var wrapper struct {
-		Lifecycle      string              `json:"lifecycle"`
-		Record         *museApprovalRecord `json:"record"`
-		ApprovalRecord *museApprovalRecord `json:"approval_record"`
-		Approval       *museApprovalRecord `json:"approval"`
-		museApprovalRecord
+		Lifecycle string              `json:"lifecycle"`
+		Record    *museApprovalRecord `json:"record"`
 	}
 	if err := json.Unmarshal(data, &wrapper); err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to decode Muse approval record")
 		return true
+	} else if wrapper.Record == nil {
+		return true
 	}
-	record := &wrapper.museApprovalRecord
-	if wrapper.Record != nil {
-		record = wrapper.Record
-	} else if wrapper.ApprovalRecord != nil {
-		record = wrapper.ApprovalRecord
-	} else if wrapper.Approval != nil {
-		record = wrapper.Approval
-	}
+	record := wrapper.Record
 	approvalID := strings.TrimSpace(record.ApprovalID)
 	if approvalID == "" {
 		return true
@@ -290,6 +282,13 @@ func (wa *WhatsAppClient) handleMuseApproval(ctx context.Context, data json.RawM
 		ConvertMessageFunc: convertMuseApproval,
 	}
 	if resolution != "" {
+		if existing, err := wa.Main.Bridge.DB.Message.GetFirstPartByID(ctx, wa.UserLogin.ID, evt.ID); err != nil {
+			log.Err(err).Msg("Failed to get Muse approval poll")
+			return true
+		} else if existing == nil {
+			log.Debug().Msg("Ignoring resolved Muse approval record without a bridged poll")
+			return true
+		}
 		evt.Type = bridgev2.RemoteEventEdit
 		evt.TargetMessage = evt.ID
 		evt.ConvertEditFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data *waid.MuseApprovalMeta) (*bridgev2.ConvertedEdit, error) {
@@ -391,6 +390,12 @@ func convertMuseApproval(ctx context.Context, portal *bridgev2.Portal, intent br
 	}, nil
 }
 
+var (
+	errMuseDecisionNotSent     = errors.New("failed to send decision to muse")
+	errMuseDecisionRejected    = errors.New("muse rejected the decision")
+	errMuseDecisionUnconfirmed = errors.New("muse didn't confirm the decision")
+)
+
 type museResponse struct {
 	Status string
 	Body   json.RawMessage
@@ -428,7 +433,7 @@ func (wa *WhatsAppClient) decideMuseApproval(ctx context.Context, approvalID, de
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to send decision: %w", err)
+		return fmt.Errorf("%w: %w", errMuseDecisionNotSent, err)
 	}
 	select {
 	case resp := <-ch:
@@ -438,14 +443,11 @@ func (wa *WhatsAppClient) decideMuseApproval(ctx context.Context, approvalID, de
 				ErrorCode    string `json:"error_code"`
 			}
 			_ = json.Unmarshal(resp.Body, &body)
-			if body.ErrorMessage != "" {
-				return fmt.Errorf("muse rejected the decision: %s", body.ErrorMessage)
-			}
-			return fmt.Errorf("muse rejected the decision (%s)", cmp.Or(body.ErrorCode, resp.Status))
+			return fmt.Errorf("%w: %s", errMuseDecisionRejected, cmp.Or(body.ErrorMessage, body.ErrorCode, resp.Status))
 		}
 		return nil
 	case <-time.After(30 * time.Second):
-		return fmt.Errorf("muse didn't confirm the decision")
+		return errMuseDecisionUnconfirmed
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -467,14 +469,23 @@ func (wa *WhatsAppClient) handleMuseApprovalVote(ctx context.Context, msg *bridg
 	parts, err := wa.Main.Bridge.DB.Message.GetAllPartsByID(ctx, msg.Portal.Receiver, msg.VoteTo.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get approval poll parts: %w", err)
-	} else if slices.ContainsFunc(parts, func(part *database.Message) bool { return part.PartID == museApprovalEndPart }) {
+	} else if wa.museDecided.Has(meta.ID) || slices.ContainsFunc(parts, func(part *database.Message) bool { return part.PartID == museApprovalEndPart }) {
 		return nil, museVoteError("this request has already been decided", event.MessageStatusUnsupported)
 	}
 	decision := meta.Options[i].Kind
 	if err = wa.decideMuseApproval(ctx, meta.ID, decision); err != nil {
 		zerolog.Ctx(ctx).Err(err).Str("approval_id", meta.ID).Str("decision", decision).Msg("Failed to send Muse approval decision")
-		return nil, bridgev2.WrapErrorInStatus(err).WithErrorAsMessage().WithSendNotice(true).WithErrorReason(event.MessageStatusNetworkError).WithStatus(event.MessageStatusRetriable)
+		status := bridgev2.WrapErrorInStatus(err).WithErrorAsMessage().WithSendNotice(true).WithErrorReason(event.MessageStatusNetworkError)
+		switch {
+		case errors.Is(err, errMuseDecisionRejected):
+			return nil, status.WithIsCertain(true).WithStatus(event.MessageStatusFail)
+		case errors.Is(err, errMuseDecisionNotSent):
+			return nil, status.WithIsCertain(true).WithStatus(event.MessageStatusRetriable)
+		default:
+			return nil, status.WithIsCertain(false).WithStatus(event.MessageStatusFail)
+		}
 	}
+	wa.museDecided.Add(meta.ID)
 	return &bridgev2.MatrixMessageResponse{
 		DB: &database.Message{
 			ID:       waid.MakeFakeMessageID(types.MuseJID, wa.JID, "approval-vote-"+string(msg.Event.ID)),
