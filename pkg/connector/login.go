@@ -19,6 +19,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/status"
@@ -51,14 +52,16 @@ func (wa *WhatsAppConnector) GetLoginFlows() []bridgev2.LoginFlow {
 
 var (
 	ErrLoginClientOutdated = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.CLIENT_OUTDATED",
-		Err:        "Got client outdated error while waiting for QRs. The bridge must be updated to continue.",
-		StatusCode: http.StatusInternalServerError,
+		ErrCode:        "FI.MAU.WHATSAPP.CLIENT_OUTDATED",
+		Err:            "Got client outdated error while waiting for QRs. The bridge must be updated to continue.",
+		StatusCode:     http.StatusInternalServerError,
+		LoginErrorKind: mautrix.LoginErrorKindInternal,
 	}
 	ErrLoginMultideviceNotEnabled = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.MULTIDEVICE_NOT_ENABLED",
-		Err:        "Please enable WhatsApp web multidevice and scan the QR code again.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.WHATSAPP.MULTIDEVICE_NOT_ENABLED",
+		Err:            "Please enable WhatsApp web multidevice and scan the QR code again.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 	ErrLoginTimeout      = bridgev2.ErrLoginTimedOut.WithMessage("Entering code or scanning QR timed out. Please try again.")
 	ErrLoginDisconnected = bridgev2.RespError{
@@ -72,19 +75,22 @@ var (
 		StatusCode: http.StatusInternalServerError,
 	}
 	ErrPhoneNumberTooShort = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.PHONE_NUMBER_TOO_SHORT",
-		Err:        "Phone number too short",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.WHATSAPP.PHONE_NUMBER_TOO_SHORT",
+		Err:            "Phone number too short",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrPhoneNumberIsNotInternational = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.PHONE_NUMBER_NOT_INTERNATIONAL",
-		Err:        "Phone number must be in international format",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.WHATSAPP.PHONE_NUMBER_NOT_INTERNATIONAL",
+		Err:            "Phone number must be in international format",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrRateLimitedByWhatsApp = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.RATE_LIMITED",
-		Err:        "Rate limited by WhatsApp. Try again later.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.WHATSAPP.RATE_LIMITED",
+		Err:            "Rate limited by WhatsApp. Try again later.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindRemoteLimit,
 	}
 )
 
@@ -513,9 +519,10 @@ func (wl *WALogin) SubmitWebAuthnResponse(ctx context.Context, rawResp json.RawM
 		if !wl.PasskeyConfirmationData.SkipHandoffUX {
 			wl.Cancel()
 			return nil, bridgev2.RespError{
-				ErrCode:    "FI.MAU.WHATSAPP.NOT_IMPLEMENTED",
-				Err:        "Displaying WebAuthn pairing confirmation codes is not yet implemented",
-				StatusCode: http.StatusBadRequest,
+				ErrCode:        "FI.MAU.WHATSAPP.NOT_IMPLEMENTED",
+				Err:            "Displaying WebAuthn pairing confirmation codes is not yet implemented",
+				StatusCode:     http.StatusBadRequest,
+				LoginErrorKind: mautrix.LoginErrorKindUnsupported,
 			}
 		}
 		err = wl.Client.SendPasskeyConfirmation(ctx)
