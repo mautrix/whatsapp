@@ -36,6 +36,9 @@ import (
 )
 
 func (wa *WhatsAppClient) FindAltTargetMessage(ctx context.Context, targetMsg networkid.MessageID, evt bridgev2.RemoteEventWithTargetMessage) (alts []networkid.MessageID, err error) {
+	if targetMsg == "" {
+		return nil, nil
+	}
 	parsed, err := waid.ParseMessageID(targetMsg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse target message ID: %w", err)
@@ -193,7 +196,7 @@ func (wa *WhatsAppConnector) migrateToLIDDMs(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("failed to get LID for PN portal %s: %w", key.ID, err)
 		} else if lid.IsEmpty() {
-			log.Warn().Stringer("pn", pnJID).Msg("No LID for PN portal")
+			log.Debug().Stringer("pn", pnJID).Msg("No LID for PN portal")
 			wa.unmigratedDMs.Add(key)
 			missingLID++
 			continue
