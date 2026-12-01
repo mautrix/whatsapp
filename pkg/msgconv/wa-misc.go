@@ -327,7 +327,7 @@ func (mc *MessageConverter) convertEventMessage(ctx context.Context, msg *waE2E.
 func (mc *MessageConverter) convertEventInviteMessage(ctx context.Context, msg *waE2E.EventInviteMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	return mc.convertEventMessage(ctx, &waE2E.EventMessage{
 		ContextInfo: msg.GetContextInfo(),
-		IsCanceled:  msg.IsCanceled,
+		IsCanceled:  proto.Bool(msg.GetIsCanceled() || msg.GetStatus() == waE2E.EventInviteMessage_CANCELED),
 		Name:        msg.EventTitle,
 		Description: msg.Caption,
 		Location:    &waE2E.LocationMessage{Name: msg.LocationName},
