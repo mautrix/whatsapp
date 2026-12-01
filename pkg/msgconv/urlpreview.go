@@ -45,8 +45,8 @@ func (mc *MessageConverter) convertURLPreviewToBeeper(ctx context.Context, msg *
 	output := &event.BeeperLinkPreview{
 		MatchedURL: msg.GetMatchedText(),
 		LinkPreview: event.LinkPreview{
-			Title:       msg.GetTitle(),
-			Description: msg.GetDescription(),
+			Title:       strings.ToValidUTF8(msg.GetTitle(), "\uFFFD"),
+			Description: strings.ToValidUTF8(msg.GetDescription(), "\uFFFD"),
 		},
 	}
 
