@@ -282,13 +282,6 @@ func (wa *WhatsAppClient) handleMuseApproval(ctx context.Context, data json.RawM
 		ConvertMessageFunc: convertMuseApproval,
 	}
 	if resolution != "" {
-		if existing, err := wa.Main.Bridge.DB.Message.GetFirstPartByID(ctx, wa.UserLogin.ID, evt.ID); err != nil {
-			log.Err(err).Msg("Failed to get Muse approval poll")
-			return true
-		} else if existing == nil {
-			log.Debug().Msg("Ignoring resolved Muse approval record without a bridged poll")
-			return true
-		}
 		evt.Type = bridgev2.RemoteEventEdit
 		evt.TargetMessage = evt.ID
 		evt.ConvertEditFunc = func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data *waid.MuseApprovalMeta) (*bridgev2.ConvertedEdit, error) {
