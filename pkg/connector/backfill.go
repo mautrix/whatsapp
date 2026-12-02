@@ -332,6 +332,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 		} else {
 			totalMessageCount += len(conv.GetMessages())
 		}
+		var historyJID types.JID
 		if jid == types.MetaAIJID {
 			jid = types.NewMetaAIJID
 		} else if jid.Server == types.DefaultUserServer && pnToLID != nil {
@@ -342,6 +343,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 					Stringer("lid", lid).
 					Stringer("pn", jid).
 					Msg("Rerouting phone number DM to LID in history sync")
+				historyJID = jid
 				jid = lid
 			}
 		}
@@ -441,7 +443,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 			Msg("Collected messages to save from history sync conversation")
 
 		if len(messages) > 0 {
-			err = wa.Main.DB.Conversation.Put(ctx, wadb.NewConversation(wa.UserLogin.ID, jid, conv, firstItemTime))
+			err = wa.Main.DB.Conversation.Put(ctx, wadb.NewConversation(wa.UserLogin.ID, jid, historyJID, conv, firstItemTime))
 			if err != nil {
 				if stopOnError {
 					return fmt.Errorf("failed to save conversation metadata for %s: %w", jid, err)
@@ -673,7 +675,7 @@ func (wa *WhatsAppClient) FetchMessages(ctx context.Context, params bridgev2.Fet
 				Forward:               params.Forward,
 			}, nil
 		} else if hasMore {
-			return wa.fetchMessagesFromPhone(ctx, portalJID, params)
+			return wa.fetchMessagesFromPhone(ctx, portalJID, conv, params)
 		}
 		return &bridgev2.FetchMessagesResponse{
 			HasMore: false,
@@ -847,7 +849,7 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 	}, nil
 }
 
-func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID types.JID, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID types.JID, conv *wadb.Conversation, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	if params.AnchorMessage == nil {
 		return nil, fmt.Errorf("anchor message is required to fetch messages from phone")
 	}
@@ -866,16 +868,12 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		}
 	}
 
-	var pnJID types.JID
-	if portalJID.Server == types.HiddenUserServer {
-		pnJID, err = wa.GetStore().LIDs.GetPNForLID(ctx, portalJID)
-		if err != nil {
-			zerolog.Ctx(ctx).Warn().Err(err).Stringer("portal_jid", portalJID).Msg("Failed to get phone number for on-demand history sync request")
-		}
+	requestChat := portalJID
+	if !conv.HistoryChatJID.IsEmpty() {
+		requestChat = conv.HistoryChatJID
 	}
 	msgID := wa.Client.GenerateMessageID()
-	requestChat, ok := wa.startOnDemandHistorySyncRequest(ctx, portalJID, pnJID, msgID)
-	if !ok {
+	if !wa.startOnDemandHistorySyncRequest(ctx, portalJID, msgID) {
 		return &bridgev2.FetchMessagesResponse{
 			HasMore: true,
 			Pending: true,
@@ -944,47 +942,32 @@ func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, portalJID type
 }
 
 type onDemandHistorySyncRequest struct {
-	ID         types.MessageID
-	PrevID     types.MessageID
-	SentAt     time.Time
-	PNFallback bool
+	ID     types.MessageID
+	SentAt time.Time
 }
 
 const onDemandHistorySyncRequestTimeout = 1 * time.Hour
 
-// Phones often ignore requests for DMs they still key by phone number, so unanswered LID requests are retried with the PN.
-const onDemandHistorySyncPNFallbackDelay = 1 * time.Minute
-
-func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, portalJID, pnJID types.JID, msgID types.MessageID) (types.JID, bool) {
+func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, portalJID types.JID, msgID types.MessageID) bool {
 	wa.onDemandHistorySyncLock.Lock()
 	defer wa.onDemandHistorySyncLock.Unlock()
-	req, inFlight := wa.onDemandHistorySyncRequests[portalJID]
-	if inFlight && time.Since(req.SentAt) < onDemandHistorySyncRequestTimeout {
-		if !req.PNFallback && !pnJID.IsEmpty() && time.Since(req.SentAt) > onDemandHistorySyncPNFallbackDelay {
-			zerolog.Ctx(ctx).Debug().
-				Str("unanswered_request_msg_id", req.ID).
-				Stringer("portal_jid", portalJID).
-				Time("sent_at", req.SentAt).
-				Msg("Previous history sync request wasn't answered, retrying with phone number JID")
-			wa.onDemandHistorySyncRequests[portalJID] = onDemandHistorySyncRequest{ID: msgID, PrevID: req.ID, SentAt: time.Now(), PNFallback: true}
-			return pnJID, true
-		}
+	if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; inFlight && time.Since(req.SentAt) < onDemandHistorySyncRequestTimeout {
 		zerolog.Ctx(ctx).Debug().
 			Str("in_flight_request_msg_id", req.ID).
 			Stringer("portal_jid", portalJID).
 			Time("sent_at", req.SentAt).
 			Msg("Not sending history sync request, previous request is still in flight")
-		return types.EmptyJID, false
+		return false
 	}
 	wa.onDemandHistorySyncRequests[portalJID] = onDemandHistorySyncRequest{ID: msgID, SentAt: time.Now()}
-	return portalJID, true
+	return true
 }
 
 func (wa *WhatsAppClient) finishOnDemandHistorySyncRequest(sessionID string) {
 	wa.onDemandHistorySyncLock.Lock()
 	defer wa.onDemandHistorySyncLock.Unlock()
 	for chatJID, req := range wa.onDemandHistorySyncRequests {
-		if req.ID == sessionID || (req.PrevID != "" && req.PrevID == sessionID) {
+		if req.ID == sessionID {
 			delete(wa.onDemandHistorySyncRequests, chatJID)
 		}
 	}
