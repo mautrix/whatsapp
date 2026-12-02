@@ -87,6 +87,8 @@ func (wa *WhatsAppClient) validateIdentifer(ctx context.Context, number string) 
 	number, err := bridgev2.CleanNonInternationalPhoneNumber(number)
 	if err != nil {
 		return types.EmptyJID, bridgev2.WrapRespErr(err, mautrix.MInvalidParam)
+	} else if strings.TrimPrefix(number, "+") == "" {
+		return types.EmptyJID, bridgev2.WrapRespErr(errors.New("phone number must contain numbers"), mautrix.MInvalidParam)
 	} else if wa.Client == nil || !wa.Client.IsLoggedIn() {
 		return types.EmptyJID, bridgev2.ErrNotLoggedIn
 	} else if entry, ok := isOnWhatsappCache.Get(number); ok && time.Since(entry.ts) < 4*time.Hour {
