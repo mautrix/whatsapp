@@ -249,6 +249,10 @@ func (mc *MessageConverter) EditToWhatsApp(
 		message, _, err := mc.ToWhatsApp(ctx, client, evt, content, nil, nil, portal, origSender)
 		return message, err
 	case event.MsgImage, event.MsgVideo, event.MsgFile:
+		if content.GetInfo().MimeType == "" {
+			message, _, err := mc.ToWhatsApp(ctx, client, evt, content, nil, nil, portal, origSender)
+			return message, err
+		}
 		ctx = context.WithValue(ctx, contextKeyClient, client)
 		ctx = context.WithValue(ctx, contextKeyPortal, portal)
 		contextInfo := mc.generateContextInfo(ctx, nil, content.RelatesTo, portal, content.BeeperDisappearingTimer, mc.allowRoomMention(ctx, portal, origSender, content.Mentions))
