@@ -889,7 +889,7 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		ID:        parsed.ID,
 		Timestamp: anchor.Timestamp,
 	}
-	if cursorAnchor := parseOnDemandAnchorCursor(params.Cursor, portalJID); cursorAnchor != nil && !cursorAnchor.Timestamp.After(anchorInfo.Timestamp) {
+	if cursorAnchor := parseOnDemandAnchorCursor(params.Cursor, requestChat); cursorAnchor != nil && !cursorAnchor.Timestamp.After(anchorInfo.Timestamp) {
 		anchorInfo = cursorAnchor
 	}
 	reqData := wa.Client.BuildHistorySyncRequest(anchorInfo, 50)
@@ -920,7 +920,7 @@ func makeOnDemandAnchorCursor(msg *waWeb.WebMessageInfo) networkid.PaginationCur
 	return networkid.PaginationCursor(fmt.Sprintf("%d:%t:%s", msg.GetMessageTimestamp(), msg.GetKey().GetFromMe(), msg.GetKey().GetID()))
 }
 
-func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, portalJID types.JID) *types.MessageInfo {
+func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, chatJID types.JID) *types.MessageInfo {
 	tsStr, rest, ok := strings.Cut(string(cursor), ":")
 	if !ok {
 		return nil
@@ -932,9 +932,9 @@ func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, portalJID type
 	}
 	return &types.MessageInfo{
 		MessageSource: types.MessageSource{
-			Chat:     portalJID,
+			Chat:     chatJID,
 			IsFromMe: fromMeStr == "true",
-			IsGroup:  portalJID.Server == types.GroupServer,
+			IsGroup:  chatJID.Server == types.GroupServer,
 		},
 		ID:        msgID,
 		Timestamp: time.Unix(ts, 0),
