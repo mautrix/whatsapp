@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/shape"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"golang.org/x/net/idna"
@@ -44,8 +45,8 @@ func (mc *MessageConverter) convertURLPreviewToBeeper(ctx context.Context, msg *
 	output := &event.BeeperLinkPreview{
 		MatchedURL: msg.GetMatchedText(),
 		LinkPreview: event.LinkPreview{
-			Title:       msg.GetTitle(),
-			Description: msg.GetDescription(),
+			Title:       strings.ToValidUTF8(msg.GetTitle(), "\uFFFD"),
+			Description: strings.ToValidUTF8(msg.GetDescription(), "\uFFFD"),
 		},
 	}
 
@@ -56,7 +57,12 @@ func (mc *MessageConverter) convertURLPreviewToBeeper(ctx context.Context, msg *
 		if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
 			zerolog.Ctx(ctx).Debug().Err(err).Msg("Failed to download thumbnail for link preview")
 		} else if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to download thumbnail for link preview")
+			zerolog.Ctx(ctx).Err(err).
+				Bool("has_media_key", len(msg.GetMediaKey()) > 0).
+				Bool("has_jpeg_thumbnail", len(msg.GetJPEGThumbnail()) > 0).
+				Bool("thumbnail_hashes_equal", len(msg.GetThumbnailSHA256()) > 0 && bytes.Equal(msg.GetThumbnailSHA256(), msg.GetThumbnailEncSHA256())).
+				Ints32("set_fields", shape.ProtoFields(msg)).
+				Msg("Failed to download thumbnail for link preview")
 		}
 	}
 	if thumbnailData == nil && msg.JPEGThumbnail != nil {
@@ -95,6 +101,7 @@ func (mc *MessageConverter) convertURLPreviewToWhatsApp(ctx context.Context, con
 	log := zerolog.Ctx(ctx)
 	var preview *event.BeeperLinkPreview
 
+	var fetchURL string
 	if content.BeeperLinkPreviews != nil {
 		// Note: this check explicitly happens after checking for nil: empty arrays are treated as no previews,
 		//       but omitting the field means the bridge may look for URLs in the message text.
@@ -102,23 +109,34 @@ func (mc *MessageConverter) convertURLPreviewToWhatsApp(ctx context.Context, con
 			return false
 		}
 		// WhatsApp only supports a single preview.
-		preview = content.BeeperLinkPreviews[0]
-	} else if mc.FetchURLPreviews {
+		for _, candidate := range content.BeeperLinkPreviews {
+			if candidate != nil && (candidate.Title != "" || candidate.Description != "" || candidate.ImageURL != "" || candidate.ImageEncryption != nil) {
+				preview = candidate
+				break
+			}
+		}
+		if preview == nil && content.BeeperLinkPreviews[0] != nil {
+			fetchURL = content.BeeperLinkPreviews[0].MatchedURL
+		}
+	} else {
+		fetchURL = URLRegex.FindString(content.Body)
+	}
+	if preview == nil && mc.FetchURLPreviews {
 		if conn, ok := mc.Bridge.Matrix.(bridgev2.MatrixConnectorWithURLPreviews); !ok {
 			return false
-		} else if matchedURL := URLRegex.FindString(content.Body); len(matchedURL) == 0 {
+		} else if len(fetchURL) == 0 {
 			return false
-		} else if parsed, err := url.Parse(matchedURL); err != nil {
+		} else if parsed, err := url.Parse(fetchURL); err != nil {
 			return false
 		} else if parsed.Host, err = idna.ToASCII(parsed.Host); err != nil {
 			return false
 		} else if mxPreview, err := conn.GetURLPreview(ctx, parsed.String()); err != nil {
-			log.Err(err).Str("url", matchedURL).Msg("Failed to fetch URL preview")
+			log.Err(err).Str("url", fetchURL).Msg("Failed to fetch URL preview")
 			return false
 		} else {
 			preview = &event.BeeperLinkPreview{
 				LinkPreview: *mxPreview,
-				MatchedURL:  matchedURL,
+				MatchedURL:  fetchURL,
 			}
 		}
 	}
