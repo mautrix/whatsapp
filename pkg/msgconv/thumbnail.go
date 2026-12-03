@@ -85,10 +85,7 @@ func createThumbnail(source []byte, png bool) ([]byte, error) {
 }
 
 func createVideoThumbnail(ctx context.Context, data []byte, mime string) ([]byte, error) {
-	if !ffmpeg.Supported() {
-		return nil, fmt.Errorf("ffmpeg is not available")
-	}
-	frame, err := ffmpeg.ConvertBytes(ctx, data, ".jpg", []string{}, []string{"-frames:v", "1", "-update", "1", "-f", "image2"}, mime)
+	frame, err := ffmpeg.ConvertBytes(ctx, data, ".jpg", []string{}, []string{"-frames:v", "1", "-vf", "scale='if(gt(iw,ih),min(960,iw),-2)':'if(gt(iw,ih),-2,min(960,ih))'", "-update", "1", "-f", "image2"}, mime)
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract first frame: %w", err)
 	}

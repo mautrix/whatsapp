@@ -757,7 +757,7 @@ func (mc *MessageConverter) reuploadFileToWhatsApp(
 	// Audio doesn't have thumbnails
 	if mediaType != whatsmeow.MediaAudio {
 		thumbnail, err = mc.downloadThumbnail(ctx, data, content.GetInfo().ThumbnailURL, content.GetInfo().ThumbnailFile, isSticker)
-		if thumbnail == nil && mediaType == whatsmeow.MediaVideo {
+		if thumbnail == nil && mediaType == whatsmeow.MediaVideo && ffmpeg.Supported() {
 			thumbnail, err = createVideoThumbnail(ctx, data, mime)
 		}
 		// Ignore format errors for non-image files, we don't care about those thumbnails
