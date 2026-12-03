@@ -22,6 +22,7 @@ type Conversation struct {
 	BridgeID                  networkid.BridgeID
 	UserLoginID               networkid.UserLoginID
 	ChatJID                   types.JID
+	HistoryChatJID            types.JID
 	LastMessageTimestamp      time.Time
 	Archived                  *bool
 	Pinned                    *bool
@@ -40,7 +41,7 @@ func parseHistoryTime(ts *uint64) time.Time {
 	return time.Unix(int64(*ts), 0)
 }
 
-func NewConversation(loginID networkid.UserLoginID, chatJID types.JID, conv *waHistorySync.Conversation, mostRecentMessage time.Time) *Conversation {
+func NewConversation(loginID networkid.UserLoginID, chatJID, historyChatJID types.JID, conv *waHistorySync.Conversation, mostRecentMessage time.Time) *Conversation {
 	var pinned *bool
 	if conv.Pinned != nil {
 		pinned = ptr.Ptr(*conv.Pinned > 0)
@@ -52,6 +53,7 @@ func NewConversation(loginID networkid.UserLoginID, chatJID types.JID, conv *waH
 	return &Conversation{
 		UserLoginID:               loginID,
 		ChatJID:                   chatJID,
+		HistoryChatJID:            historyChatJID,
 		LastMessageTimestamp:      lastMessageTS,
 		Archived:                  conv.Archived,
 		Pinned:                    pinned,
@@ -69,9 +71,9 @@ const (
 		INSERT INTO whatsapp_history_sync_conversation (
 			bridge_id, user_login_id, chat_jid, last_message_timestamp, archived, pinned, mute_end_time,
 			end_of_history_transfer_type, ephemeral_expiration, ephemeral_setting_timestamp, marked_as_unread,
-			unread_count
+			unread_count, history_chat_jid
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (bridge_id, user_login_id, chat_jid)
 		DO UPDATE SET
 			last_message_timestamp=CASE
@@ -87,13 +89,14 @@ const (
 			ephemeral_expiration=COALESCE(excluded.ephemeral_expiration, whatsapp_history_sync_conversation.ephemeral_expiration),
 			ephemeral_setting_timestamp=COALESCE(excluded.ephemeral_setting_timestamp, whatsapp_history_sync_conversation.ephemeral_setting_timestamp),
 			marked_as_unread=COALESCE(excluded.marked_as_unread, whatsapp_history_sync_conversation.marked_as_unread),
-			unread_count=COALESCE(excluded.unread_count, whatsapp_history_sync_conversation.unread_count)
+			unread_count=COALESCE(excluded.unread_count, whatsapp_history_sync_conversation.unread_count),
+			history_chat_jid=excluded.history_chat_jid
 	`
 	getRecentConversations = `
 		SELECT
 			bridge_id, user_login_id, chat_jid, last_message_timestamp, archived, pinned, mute_end_time,
 			end_of_history_transfer_type, ephemeral_expiration, ephemeral_setting_timestamp, marked_as_unread,
-			unread_count
+			unread_count, history_chat_jid
 		FROM whatsapp_history_sync_conversation
 		WHERE bridge_id=$1 AND user_login_id=$2 AND (synced_login_ts IS NULL OR synced_login_ts < $4)
 		ORDER BY last_message_timestamp DESC
@@ -103,7 +106,7 @@ const (
 		SELECT
 			bridge_id, user_login_id, chat_jid, last_message_timestamp, archived, pinned, mute_end_time,
 			end_of_history_transfer_type, ephemeral_expiration, ephemeral_setting_timestamp, marked_as_unread,
-			unread_count
+			unread_count, history_chat_jid
 		FROM whatsapp_history_sync_conversation
 		WHERE bridge_id=$1 AND user_login_id=$2 AND chat_jid=$3
 	`
@@ -172,6 +175,7 @@ func (c *Conversation) sqlVariables() []any {
 		c.EphemeralSettingTimestamp,
 		c.MarkedAsUnread,
 		c.UnreadCount,
+		c.HistoryChatJID,
 	}
 }
 
@@ -190,6 +194,7 @@ func (c *Conversation) Scan(row dbutil.Scannable) (*Conversation, error) {
 		&c.EphemeralSettingTimestamp,
 		&c.MarkedAsUnread,
 		&c.UnreadCount,
+		&c.HistoryChatJID,
 	)
 	if err != nil {
 		return nil, err
