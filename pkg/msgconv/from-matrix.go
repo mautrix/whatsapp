@@ -581,9 +581,6 @@ func convertUnsupportedVideoCodec(ctx context.Context, data []byte, mime string)
 	audioSupported := !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
 		return stream.CodecType == "audio" && stream.CodecName != "aac"
 	})
-	if videoSupported && audioSupported {
-		return data, mime, nil
-	}
 	videoArgs := []string{"-c:v", "copy"}
 	if !videoSupported {
 		videoArgs = []string{
@@ -591,9 +588,16 @@ func convertUnsupportedVideoCodec(ctx context.Context, data []byte, mime string)
 			"-filter:v", "crop='floor(in_w/2)*2:floor(in_h/2)*2'",
 		}
 	}
+	audioCodec := "copy"
+	if !audioSupported {
+		audioCodec = "aac"
+	}
 	outputPath := filepath.Join(tempdir, "output.mp4")
-	err = ffmpeg.ConvertPathWithDestination(ctx, inputPath, outputPath, nil, append(videoArgs, "-c:a", "aac", "-movflags", "+faststart"), false)
-	if err != nil {
+	err = ffmpeg.ConvertPathWithDestination(ctx, inputPath, outputPath, nil, append(videoArgs, "-c:a", audioCodec, "-movflags", "+faststart"), false)
+	if err != nil && videoSupported && audioSupported {
+		log.Warn().Err(err).Msg("Failed to remux video, sending it as-is")
+		return data, mime, nil
+	} else if err != nil {
 		return nil, mime, err
 	}
 	converted, err := os.ReadFile(outputPath)
