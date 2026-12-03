@@ -25,6 +25,7 @@ import (
 	"image/png"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/ffmpeg"
 	"golang.org/x/image/draw"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -81,6 +82,17 @@ func createThumbnailAndGetSize(source []byte, pngThumbnail bool) ([]byte, int, i
 func createThumbnail(source []byte, png bool) ([]byte, error) {
 	data, _, _, err := createThumbnailAndGetSize(source, png)
 	return data, err
+}
+
+func createVideoThumbnail(ctx context.Context, data []byte, mime string) ([]byte, error) {
+	if !ffmpeg.Supported() {
+		return nil, fmt.Errorf("ffmpeg is not available")
+	}
+	frame, err := ffmpeg.ConvertBytes(ctx, data, ".jpg", []string{}, []string{"-frames:v", "1", "-update", "1", "-f", "image2"}, mime)
+	if err != nil {
+		return nil, fmt.Errorf("failed to extract first frame: %w", err)
+	}
+	return createThumbnail(frame, false)
 }
 
 func (mc *MessageConverter) downloadThumbnail(ctx context.Context, original []byte, thumbnailURL id.ContentURIString, thumbnailFile *event.EncryptedFileInfo, png bool) ([]byte, error) {
