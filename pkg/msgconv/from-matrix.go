@@ -594,10 +594,11 @@ func convertUnsupportedVideoCodec(ctx context.Context, data []byte, mime string)
 	}
 	outputPath := filepath.Join(tempdir, "output.mp4")
 	err = ffmpeg.ConvertPathWithDestination(ctx, inputPath, outputPath, nil, append(videoArgs, "-c:a", audioCodec, "-movflags", "+faststart"), false)
-	if err != nil && videoSupported && audioSupported {
-		log.Warn().Err(err).Msg("Failed to remux video, sending it as-is")
-		return data, mime, nil
-	} else if err != nil {
+	if err != nil {
+		if videoSupported && audioSupported {
+			log.Warn().Err(err).Msg("Failed to remux video, sending it as-is")
+			return data, mime, nil
+		}
 		return nil, mime, err
 	}
 	converted, err := os.ReadFile(outputPath)
