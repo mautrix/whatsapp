@@ -324,6 +324,19 @@ func (mc *MessageConverter) convertEventMessage(ctx context.Context, msg *waE2E.
 	}, msg.GetContextInfo()
 }
 
+func (mc *MessageConverter) convertEventInviteMessage(ctx context.Context, msg *waE2E.EventInviteMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
+	return mc.convertEventMessage(ctx, &waE2E.EventMessage{
+		ContextInfo: msg.GetContextInfo(),
+		IsCanceled:  proto.Bool(msg.GetIsCanceled() || msg.GetStatus() == waE2E.EventInviteMessage_CANCELED),
+		Name:        msg.EventTitle,
+		Description: msg.Caption,
+		Location:    &waE2E.LocationMessage{Name: msg.LocationName},
+		JoinLink:    msg.CallLink,
+		StartTime:   msg.StartTime,
+		EndTime:     msg.EndTime,
+	})
+}
+
 func (mc *MessageConverter) convertPinInChatMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.PinInChatMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	body := "Pinned a message"
 	if msg.GetType() == waE2E.PinInChatMessage_UNPIN_FOR_ALL {

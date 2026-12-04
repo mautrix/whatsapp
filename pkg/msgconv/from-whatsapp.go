@@ -194,6 +194,8 @@ func (mc *MessageConverter) ToMatrix(
 		part, contextInfo = mc.convertPollUpdateMessage(ctx, info, waMsg.PollUpdateMessage)
 	case waMsg.EventMessage != nil:
 		part, contextInfo = mc.convertEventMessage(ctx, waMsg.EventMessage)
+	case waMsg.EventInviteMessage != nil:
+		part, contextInfo = mc.convertEventInviteMessage(ctx, waMsg.EventInviteMessage)
 	case waMsg.PinInChatMessage != nil:
 		part, contextInfo = mc.convertPinInChatMessage(ctx, info, waMsg.PinInChatMessage)
 	case waMsg.KeepInChatMessage != nil:
