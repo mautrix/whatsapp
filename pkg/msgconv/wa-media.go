@@ -75,6 +75,7 @@ func (mc *MessageConverter) convertMediaMessage(
 		cachedPart.Content.Body = preparedMedia.Body
 		cachedPart.Content.Format = preparedMedia.Format
 		cachedPart.Content.FormattedBody = preparedMedia.FormattedBody
+		cachedPart.Content.MSC4553Forwarded = nil
 		return cachedPart, contextInfo
 	}
 	mediaKeys := &FailedMediaKeys{
