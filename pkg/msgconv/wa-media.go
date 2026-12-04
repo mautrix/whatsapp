@@ -273,14 +273,10 @@ func fixStickerDimensions(info *event.FileInfo) {
 }
 
 func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
-	extraInfo := map[string]any{}
 	data := &PreparedMedia{
 		Type: event.EventMessage,
 		MessageEventContent: &event.MessageEventContent{
 			Info: &event.FileInfo{},
-		},
-		Extra: map[string]any{
-			"info": extraInfo,
 		},
 	}
 	if durationMsg, ok := rawMsg.(MediaMessageWithDuration); ok {
@@ -325,11 +321,13 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 		data.MsgType = event.MsgVideo
 		pairedMediaType := msg.GetContextInfo().GetPairedMediaType()
 		if msg.GetGifPlayback() || pairedMediaType == waE2E.ContextInfo_MOTION_PHOTO_PARENT || pairedMediaType == waE2E.ContextInfo_MOTION_PHOTO_CHILD {
-			extraInfo["fi.mau.gif"] = true
-			extraInfo["fi.mau.loop"] = true
-			extraInfo["fi.mau.autoplay"] = true
-			extraInfo["fi.mau.hide_controls"] = true
-			extraInfo["fi.mau.no_audio"] = true
+			data.Info.MauGIF = true
+			data.Info.Extra = map[string]any{
+				"fi.mau.loop":          true,
+				"fi.mau.autoplay":      true,
+				"fi.mau.hide_controls": true,
+				"fi.mau.no_audio":      true,
+			}
 		}
 		data.FileName = "video" + exmime.ExtensionFromMimetype(msg.GetMimetype())
 	default:
