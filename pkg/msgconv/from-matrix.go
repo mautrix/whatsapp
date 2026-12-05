@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exmime"
 	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/util/random"
@@ -596,8 +597,10 @@ func convertToWebP(file *os.File) (int, error) {
 }
 
 func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string, error) {
+	trimmedMime := exmime.Trim(mime)
+	isAllowedType := trimmedMime == "video/mp4" || trimmedMime == "video/3gpp"
 	if !ffmpeg.Supported() {
-		if mime != "video/mp4" && mime != "video/3gpp" {
+		if !isAllowedType {
 			return "", fmt.Errorf("%w %s in video message", bridgev2.ErrUnsupportedMediaType, mime)
 		}
 		return "", nil
@@ -608,7 +611,7 @@ func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string,
 	}
 	log := zerolog.Ctx(ctx)
 	var videoSupported, videoFragmented, audioSupported bool
-	if mime == "video/mp4" || mime == "video/3gpp" {
+	if isAllowedType {
 		if !ffmpeg.ProbeSupported() {
 			return "", nil
 		}
