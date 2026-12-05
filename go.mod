@@ -12,7 +12,7 @@ require (
 	github.com/rs/zerolog v1.35.1
 	github.com/tidwall/gjson v1.20.0
 	github.com/yuin/goldmark v1.8.7
-	go.mau.fi/util v0.11.2-0.20261124193158-ca7820d78067
+	go.mau.fi/util v0.11.2-0.20261205122314-fef93a2aafd7
 	go.mau.fi/webp v0.3.0
 	go.mau.fi/whatsmeow v0.0.0-20261127144454-3fe87b230cba
 	golang.org/x/image v0.48.0
