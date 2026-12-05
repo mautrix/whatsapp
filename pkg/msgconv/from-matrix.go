@@ -607,7 +607,7 @@ func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string,
 		return "", fmt.Errorf("%w %s in video message", bridgev2.ErrUnsupportedMediaType, mime)
 	}
 	log := zerolog.Ctx(ctx)
-	var videoSupported, audioSupported bool
+	var videoSupported, videoFragmented, audioSupported bool
 	if mime == "video/mp4" || mime == "video/3gpp" {
 		if !ffmpeg.ProbeSupported() {
 			return "", nil
@@ -628,14 +628,13 @@ func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string,
 			if err != nil {
 				return "", nil
 			}
-			fragmented, err := isFragmentedMP4(file, stat.Size())
+			videoFragmented, err = isFragmentedMP4(file, stat.Size())
 			if err != nil {
 				log.Warn().Err(err).Msg("Failed to check if mp4 is fragmented")
 			}
-			videoSupported = err == nil && !fragmented
 		}
 	}
-	if videoSupported && audioSupported {
+	if videoSupported && !videoFragmented && audioSupported {
 		return "", nil
 	}
 	videoArgs := []string{"-c:v", "copy"}

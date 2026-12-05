@@ -250,6 +250,10 @@ func PackAnimatedSticker(file *os.File) error {
 	if err != nil {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek file: %w", err)
+	}
 	err = file.Truncate(0)
 	if err != nil {
 		return fmt.Errorf("failed to truncate file: %w", err)
