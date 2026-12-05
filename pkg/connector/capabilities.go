@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"maps"
+	"strconv"
 	"time"
 
 	"go.mau.fi/util/ffmpeg"
@@ -54,7 +55,7 @@ func (wa *WhatsAppConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilit
 }
 
 func (wa *WhatsAppConnector) GetBridgeInfoVersion() (info, caps int) {
-	return 1, 11
+	return 1, 12
 }
 
 const WAMaxFileSize = 2000 * 1024 * 1024
@@ -198,47 +199,70 @@ var whatsappCaps = &event.RoomFeatures{
 	DeleteChat:           true,
 }
 
-var whatsappGroupCaps *event.RoomFeatures
-var whatsappDMCaps *event.RoomFeatures
-var whatsappCAGCaps *event.RoomFeatures
-var whatsappNoteToSelfCaps *event.RoomFeatures
+type whatsappRoomCaps struct {
+	Default    *event.RoomFeatures
+	DM         *event.RoomFeatures
+	NoteToSelf *event.RoomFeatures
+	Group      *event.RoomFeatures
+	CAG        *event.RoomFeatures
+}
 
-func init() {
-	whatsappDMCaps = ptr.Clone(whatsappCaps)
-	whatsappDMCaps.ID = capID() + "+dm"
-	whatsappDMCaps.State = event.StateFeatureMap{
+func makeRoomCaps(maxFileSize int64) *whatsappRoomCaps {
+	defaultCaps := ptr.Clone(whatsappCaps)
+	if maxFileSize < WAMaxFileSize {
+		defaultCaps.ID += "+maxsize" + strconv.FormatInt(maxFileSize, 10)
+		defaultCaps.File = make(event.FileFeatureMap, len(whatsappCaps.File))
+		for msgType, feat := range whatsappCaps.File {
+			clamped := *feat
+			clamped.MaxSize = min(clamped.MaxSize, maxFileSize)
+			defaultCaps.File[msgType] = &clamped
+		}
+	}
+
+	dmCaps := ptr.Clone(defaultCaps)
+	dmCaps.ID = defaultCaps.ID + "+dm"
+	dmCaps.State = event.StateFeatureMap{
 		event.StateBeeperDisappearingTimer.Type: {Level: event.CapLevelFullySupported},
 	}
-	whatsappDMCaps.BlockUser = true
-	whatsappDMCaps.MemberActions = nil
+	dmCaps.BlockUser = true
+	dmCaps.MemberActions = nil
 
-	whatsappNoteToSelfCaps = ptr.Clone(whatsappDMCaps)
-	whatsappNoteToSelfCaps.ID = capID() + "+self"
-	whatsappNoteToSelfCaps.BlockUser = false
+	noteToSelfCaps := ptr.Clone(dmCaps)
+	noteToSelfCaps.ID = defaultCaps.ID + "+self"
+	noteToSelfCaps.BlockUser = false
 
-	whatsappGroupCaps = ptr.Clone(whatsappCaps)
-	whatsappGroupCaps.ID = capID() + "+group"
-	whatsappGroupCaps.Formatting = maps.Clone(whatsappCaps.Formatting)
-	whatsappGroupCaps.Formatting[event.FmtAtRoomMention] = event.CapLevelFullySupported
+	groupCaps := ptr.Clone(defaultCaps)
+	groupCaps.ID = defaultCaps.ID + "+group"
+	groupCaps.Formatting = maps.Clone(defaultCaps.Formatting)
+	groupCaps.Formatting[event.FmtAtRoomMention] = event.CapLevelFullySupported
 
-	whatsappCAGCaps = ptr.Clone(whatsappGroupCaps)
-	whatsappCAGCaps.ID = capID() + "+cag"
-	whatsappCAGCaps.Reply = event.CapLevelUnsupported
-	whatsappCAGCaps.Thread = event.CapLevelFullySupported
+	cagCaps := ptr.Clone(groupCaps)
+	cagCaps.ID = defaultCaps.ID + "+cag"
+	cagCaps.Reply = event.CapLevelUnsupported
+	cagCaps.Thread = event.CapLevelFullySupported
+
+	return &whatsappRoomCaps{
+		Default:    defaultCaps,
+		DM:         dmCaps,
+		NoteToSelf: noteToSelfCaps,
+		Group:      groupCaps,
+		CAG:        cagCaps,
+	}
 }
 
 func (wa *WhatsAppClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
+	caps := wa.Main.roomCaps
 	if portal.Metadata.(*waid.PortalMetadata).CommunityAnnouncementGroup {
-		return whatsappCAGCaps
+		return caps.CAG
 	}
 	jid, err := waid.ParsePortalID(portal.ID)
 	if portal.RoomType == database.RoomTypeDM {
 		if err == nil && wa.IsOwnJID(jid) {
-			return whatsappNoteToSelfCaps
+			return caps.NoteToSelf
 		}
-		return whatsappDMCaps
+		return caps.DM
 	} else if portal.RoomType == database.RoomTypeDefault && err == nil && jid.Server == types.GroupServer {
-		return whatsappGroupCaps
+		return caps.Group
 	}
-	return whatsappCaps
+	return caps.Default
 }

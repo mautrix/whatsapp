@@ -63,6 +63,8 @@ type WhatsAppConnector struct {
 	stopMediaEditCacheLoop atomic.Pointer[context.CancelFunc]
 
 	unmigratedDMs *exsync.Set[networkid.PortalKey]
+
+	roomCaps *whatsappRoomCaps
 }
 
 func init() {
@@ -101,6 +103,11 @@ func (wa *WhatsAppConnector) Init(bridge *bridgev2.Bridge) {
 	wa.MsgConv.DisableViewOnce = wa.Config.DisableViewOnce
 	wa.MsgConv.OldMediaSuffix = "Requesting old media is not enabled on this bridge."
 	wa.MsgConv.FetchURLPreviews = wa.Config.URLPreviews
+	maxFileSize := int64(WAMaxFileSize)
+	if mdl, ok := bridge.Matrix.(bridgev2.MatrixConnectorWithMemoryDownloadLimit); ok {
+		maxFileSize = min(maxFileSize, mdl.GetMemoryDownloadLimit())
+	}
+	wa.roomCaps = makeRoomCaps(maxFileSize)
 	if wa.Config.HistorySync.MediaRequests.AutoRequestMedia {
 		if wa.Config.HistorySync.MediaRequests.RequestMethod == MediaRequestMethodImmediate {
 			wa.MsgConv.OldMediaSuffix = "Media will be requested from your phone automatically soon."
