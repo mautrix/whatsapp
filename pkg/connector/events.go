@@ -243,9 +243,16 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		}
 		editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
 	}
-	return &bridgev2.ConvertedEdit{
+	edit := &bridgev2.ConvertedEdit{
 		ModifiedParts: []*bridgev2.ConvertedEditPart{editPart},
-	}, nil
+	}
+	if len(cm.Parts) > len(existing) {
+		edit.AddedParts = &bridgev2.ConvertedMessage{
+			Parts:     cm.Parts[len(existing):],
+			Disappear: cm.Disappear,
+		}
+	}
+	return edit, nil
 }
 
 func (evt *WAMessageEvent) GetTargetMessage() networkid.MessageID {

@@ -185,7 +185,7 @@ func (wa *WhatsAppConnector) downloadStickerDirectMedia(ctx context.Context, par
 }
 
 func (wa *WhatsAppConnector) downloadMessageDirectMedia(ctx context.Context, parsedID *waid.ParsedMediaID, params map[string]string) (mediaproxy.GetMediaResponse, error) {
-	msg, err := wa.Bridge.DB.Message.GetFirstPartByID(ctx, parsedID.UserLogin, parsedID.Message.String())
+	msg, err := wa.Bridge.DB.Message.GetPartByID(ctx, parsedID.UserLogin, parsedID.Message.String(), parsedID.PartID)
 	if err == nil && msg == nil && parsedID.Message.Chat.Server == types.HiddenUserServer && parsedID.Message.Sender.Server == types.DefaultUserServer {
 		msg, err = wa.getDirectMediaMessageWithLIDSender(ctx, parsedID)
 	}
@@ -228,7 +228,11 @@ func (wa *WhatsAppConnector) downloadMessageDirectMedia(ctx context.Context, par
 	if waClient.Client == nil {
 		return nil, fmt.Errorf("no WhatsApp client found on login")
 	}
-	return wa.makeDirectMediaResponse(ctx, waClient, keys, keys.MimeType, msg.ID, keys, params)
+	retryKeys := keys
+	if msg.PartID != "" {
+		retryKeys = nil
+	}
+	return wa.makeDirectMediaResponse(ctx, waClient, keys, keys.MimeType, msg.ID, retryKeys, params)
 }
 
 func (wa *WhatsAppConnector) getDirectMediaMessageWithLIDSender(ctx context.Context, parsedID *waid.ParsedMediaID) (*database.Message, error) {
@@ -238,7 +242,7 @@ func (wa *WhatsAppConnector) getDirectMediaMessageWithLIDSender(ctx context.Cont
 	} else if lid.IsEmpty() {
 		return nil, nil
 	}
-	return wa.Bridge.DB.Message.GetFirstPartByID(ctx, parsedID.UserLogin, waid.MakeMessageID(parsedID.Message.Chat, lid, parsedID.Message.ID))
+	return wa.Bridge.DB.Message.GetPartByID(ctx, parsedID.UserLogin, waid.MakeMessageID(parsedID.Message.Chat, lid, parsedID.Message.ID), parsedID.PartID)
 }
 
 func (wa *WhatsAppConnector) makeDirectMediaResponse(
