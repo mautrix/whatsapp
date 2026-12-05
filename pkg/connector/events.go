@@ -17,6 +17,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -519,6 +520,9 @@ func (evt *WAMediaRetry) makeErrorEdit(part *database.Message, meta *msgconv.Pre
 }
 
 func (evt *WAMediaRetry) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message) (*bridgev2.ConvertedEdit, error) {
+	slices.SortFunc(existing, func(a, b *database.Message) int {
+		return cmp.Compare(a.PartID, b.PartID)
+	})
 	meta := existing[0].Metadata.(*waid.MessageMetadata)
 	if meta.DirectMediaMeta != nil {
 		evt.wa.receiveDirectMediaRetry(ctx, existing[0], evt.MediaRetry)

@@ -281,6 +281,8 @@ func (wa *WhatsAppConnector) makeDirectMediaResponse(
 				zerolog.Ctx(ctx).Warn().Err(err).Msg("Mismatching media checksums in message. Ignoring because WhatsApp seems to ignore them too")
 			} else if errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256) {
 				return nil, mautrix.MNotFound.WithMessage("Media on WhatsApp servers doesn't match the message")
+			} else if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
+				return nil, mautrix.MNotFound.WithMessage("Media is no longer available on WhatsApp servers")
 			} else if err != nil {
 				return nil, err
 			}
