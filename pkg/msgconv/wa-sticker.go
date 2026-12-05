@@ -239,22 +239,43 @@ func (sm *StickerMetadata) ToMatrix(content *event.MessageEventContent) {
 const StickerSourceID = "whatsapp"
 const StickerPackURLPrefix = "https://wa.me/stickerpack/"
 
-func PackAnimatedSticker(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	zipWriter := zip.NewWriter(&buf)
+func PackAnimatedSticker(file *os.File) error {
+	stat, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	} else if stat.Size() > uploadFileThreshold {
+		return fmt.Errorf("file is too large (%.2f MiB)", float64(stat.Size())/1024/1024)
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek file: %w", err)
+	}
+	err = file.Truncate(0)
+	if err != nil {
+		return fmt.Errorf("failed to truncate file: %w", err)
+	}
+	zipWriter := zip.NewWriter(file)
 	f, err := zipWriter.Create("animation/animation.json")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create zip entry: %w", err)
+		return fmt.Errorf("failed to create zip entry: %w", err)
 	}
 	_, err = f.Write(data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to write zip entry: %w", err)
+		return fmt.Errorf("failed to write zip entry: %w", err)
 	}
 	err = zipWriter.Close()
 	if err != nil {
-		return nil, fmt.Errorf("failed to close zip writer: %w", err)
+		return fmt.Errorf("failed to close zip writer: %w", err)
 	}
-	return buf.Bytes(), nil
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek file: %w", err)
+	}
+	return nil
 }
 
 func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
