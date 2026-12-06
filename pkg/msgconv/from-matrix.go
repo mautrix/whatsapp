@@ -17,7 +17,6 @@
 package msgconv
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -26,9 +25,9 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -326,16 +325,17 @@ func (mc *MessageConverter) constructMediaMessage(
 				Height:      &height,
 				Seconds:     &seconds,
 
-				Caption:       proto.String(caption),
-				JPEGThumbnail: thumbnail,
-				URL:           proto.String(uploaded.URL),
-				DirectPath:    proto.String(uploaded.DirectPath),
-				MediaKey:      uploaded.MediaKey,
-				Mimetype:      proto.String(mime),
-				FileEncSHA256: uploaded.FileEncSHA256,
-				FileSHA256:    uploaded.FileSHA256,
-				FileLength:    proto.Uint64(uploaded.FileLength),
-				ContextInfo:   contextInfo,
+				Caption:          proto.String(caption),
+				JPEGThumbnail:    thumbnail,
+				URL:              proto.String(uploaded.URL),
+				DirectPath:       proto.String(uploaded.DirectPath),
+				MediaKey:         uploaded.MediaKey,
+				Mimetype:         proto.String(mime),
+				FileEncSHA256:    uploaded.FileEncSHA256,
+				FileSHA256:       uploaded.FileSHA256,
+				FileLength:       proto.Uint64(uploaded.FileLength),
+				StreamingSidecar: uploaded.StreamingSidecar,
+				ContextInfo:      contextInfo,
 			},
 		}
 	case event.MsgFile:
@@ -503,26 +503,63 @@ func (img *PaddedImage) At(x, y int) color.Color {
 	return img.Image.At(x-img.OffsetX, y-img.OffsetY)
 }
 
-func (mc *MessageConverter) convertToJPEG(webpImage []byte) ([]byte, error) {
-	decoded, _, err := image.Decode(bytes.NewReader(webpImage))
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode webp image: %w", err)
+func seekToStart(reader io.Reader) error {
+	seeker, ok := reader.(io.Seeker)
+	if ok {
+		_, err := seeker.Seek(0, io.SeekStart)
+		if err != nil {
+			return err
+		}
 	}
-
-	var jpgBuffer bytes.Buffer
-	if err = jpeg.Encode(&jpgBuffer, decoded, &jpeg.Options{Quality: 80}); err != nil {
-		return nil, fmt.Errorf("failed to encode png image: %w", err)
-	}
-
-	return jpgBuffer.Bytes(), nil
+	return nil
 }
 
-func (mc *MessageConverter) convertToWebP(img []byte) ([]byte, int, error) {
-	decodedImg, _, err := image.Decode(bytes.NewReader(img))
+func decodeImage(file io.Reader) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(file)
+	seekErr := seekToStart(file)
 	if err != nil {
-		return img, 0, fmt.Errorf("failed to decode image: %w", err)
+		return nil, fmt.Errorf("failed to decode image config: %w", err)
+	} else if cfg.Width > 12000 || cfg.Height > 12000 {
+		return nil, fmt.Errorf("%w: image is too large for re-encoding", bridgev2.ErrMediaTooLarge)
+	} else if seekErr != nil {
+		return nil, fmt.Errorf("failed to seek file after reading image config: %w", seekErr)
+	}
+	decodedImg, _, err := image.Decode(file)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode image: %w", err)
+	}
+	seekErr = seekToStart(file)
+	if seekErr != nil {
+		return nil, fmt.Errorf("failed to seek file after decoding image: %w", seekErr)
+	}
+	return decodedImg, nil
+}
+
+func convertToJPEG(file *os.File) error {
+	decoded, err := decodeImage(file)
+	if err != nil {
+		return err
+	}
+	err = file.Truncate(0)
+	if err != nil {
+		return fmt.Errorf("failed to truncate file: %w", err)
+	}
+	if err = jpeg.Encode(file, decoded, &jpeg.Options{Quality: 80}); err != nil {
+		return fmt.Errorf("failed to encode jpeg image: %w", err)
+	}
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek file after writing: %w", err)
 	}
 
+	return nil
+}
+
+func convertToWebP(file *os.File) (int, error) {
+	decodedImg, err := decodeImage(file)
+	if err != nil {
+		return 0, err
+	}
 	bounds := decodedImg.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
 	var size int
@@ -544,43 +581,65 @@ func (mc *MessageConverter) convertToWebP(img []byte) ([]byte, int, error) {
 		paddedImg.Size = size
 		decodedImg = paddedImg
 	}
-
-	var webpBuffer bytes.Buffer
-	if err = cwebp.Encode(&webpBuffer, decodedImg, nil); err != nil {
-		return img, 0, fmt.Errorf("failed to encode webp image: %w", err)
+	err = file.Truncate(0)
+	if err != nil {
+		return -1, fmt.Errorf("failed to truncate file: %w", err)
+	}
+	if err = cwebp.Encode(file, decodedImg, nil); err != nil {
+		return -1, fmt.Errorf("failed to encode webp image: %w", err)
+	}
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return -1, fmt.Errorf("failed to seek file after writing: %w", err)
 	}
 
-	return webpBuffer.Bytes(), size, nil
+	return size, nil
 }
 
-func convertUnsupportedVideoCodec(ctx context.Context, data []byte, mime string) ([]byte, string, error) {
-	if !ffmpeg.Supported() || !ffmpeg.ProbeSupported() {
-		return data, mime, nil
+func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string, error) {
+	trimmedMime := exmime.Trim(mime)
+	isAllowedType := trimmedMime == "video/mp4" || trimmedMime == "video/3gpp"
+	if !ffmpeg.Supported() {
+		if !isAllowedType {
+			return "", fmt.Errorf("%w %s in video message", bridgev2.ErrUnsupportedMediaType, mime)
+		}
+		return "", nil
+	}
+	demuxer := ffmpeg.DemuxerFromMime(mime)
+	if demuxer == "" {
+		return "", fmt.Errorf("%w %s in video message", bridgev2.ErrUnsupportedMediaType, mime)
 	}
 	log := zerolog.Ctx(ctx)
-	tempdir, err := os.MkdirTemp("", "mautrix_whatsapp_video_*")
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to create temp dir for video, sending it as-is")
-		return data, mime, nil
+	var videoSupported, videoFragmented, audioSupported bool
+	if isAllowedType {
+		if !ffmpeg.ProbeSupported() {
+			return "", nil
+		}
+		probe, err := ffmpeg.Probe(ctx, file.Name())
+		if err != nil {
+			log.Warn().Err(err).Msg("Failed to probe video, sending it as-is")
+			return "", nil
+		}
+		videoSupported = !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
+			return stream.CodecType == "video" && stream.Disposition.AttachedPic == 0 && stream.CodecName != "h264"
+		})
+		audioSupported = !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
+			return stream.CodecType == "audio" && stream.CodecName != "aac"
+		})
+		if videoSupported {
+			stat, err := file.Stat()
+			if err != nil {
+				return "", nil
+			}
+			videoFragmented, err = isFragmentedMP4(file, stat.Size())
+			if err != nil {
+				log.Warn().Err(err).Msg("Failed to check if mp4 is fragmented")
+			}
+		}
 	}
-	defer os.RemoveAll(tempdir)
-	inputPath := filepath.Join(tempdir, "input"+exmime.ExtensionFromMimetype(mime))
-	err = os.WriteFile(inputPath, data, 0600)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to write video to temp file, sending it as-is")
-		return data, mime, nil
+	if videoSupported && !videoFragmented && audioSupported {
+		return "", nil
 	}
-	probe, err := ffmpeg.Probe(ctx, inputPath)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to probe video, sending it as-is")
-		return data, mime, nil
-	}
-	videoSupported := !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
-		return stream.CodecType == "video" && stream.Disposition.AttachedPic == 0 && stream.CodecName != "h264"
-	})
-	audioSupported := !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
-		return stream.CodecType == "audio" && stream.CodecName != "aac"
-	})
 	videoArgs := []string{"-c:v", "copy"}
 	if !videoSupported {
 		videoArgs = []string{
@@ -592,20 +651,12 @@ func convertUnsupportedVideoCodec(ctx context.Context, data []byte, mime string)
 	if !audioSupported {
 		audioCodec = "aac"
 	}
-	outputPath := filepath.Join(tempdir, "output.mp4")
-	err = ffmpeg.ConvertPathWithDestination(ctx, inputPath, outputPath, nil, append(videoArgs, "-c:a", audioCodec, "-movflags", "+faststart"), false)
+	outputArgs := append(videoArgs, "-c:a", audioCodec, "-movflags", "+faststart")
+	outputPath, err := ffmpeg.ConvertPath(ctx, file.Name(), ".mp4", []string{"-f", demuxer}, outputArgs, false)
 	if err != nil {
-		if videoSupported && audioSupported {
-			log.Warn().Err(err).Msg("Failed to remux video, sending it as-is")
-			return data, mime, nil
-		}
-		return nil, mime, err
+		return "", fmt.Errorf("%w (%s to mp4): %w", bridgev2.ErrMediaConvertFailed, demuxer, err)
 	}
-	converted, err := os.ReadFile(outputPath)
-	if err != nil {
-		return nil, mime, err
-	}
-	return converted, "video/mp4", nil
+	return outputPath, nil
 }
 
 func (mc *MessageConverter) getOriginalBridgedSticker(ctx context.Context, info *event.BridgedSticker) (*types.StickerPackItem, error) {
@@ -621,156 +672,152 @@ func (mc *MessageConverter) getOriginalBridgedSticker(ctx context.Context, info 
 
 func (mc *MessageConverter) reuploadFileToWhatsApp(
 	ctx context.Context, content *event.MessageEventContent,
-) (*whatsmeow.UploadResponse, []byte, string, error) {
-	mime := content.GetInfo().MimeType
-	fileName := content.Body
-	if content.FileName != "" {
-		fileName = content.FileName
-	}
-	var data []byte
-	var err error
-	var sticker *types.StickerPackItem
-	if sticker, err = mc.getOriginalBridgedSticker(ctx, content.Info.BridgedSticker); err != nil {
+) (uploaded *whatsmeow.UploadResponse, thumbnail []byte, mime string, retErr error) {
+	if sticker, err := mc.getOriginalBridgedSticker(ctx, content.Info.BridgedSticker); err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).
 			Msg("Failed to get original bridged sticker, falling back to downloading from URL")
-		data, err = mc.Bridge.Bot.DownloadMedia(ctx, content.URL, content.File)
 	} else if sticker != nil {
-		if sticker.MimeType == "application/was" {
-			data, err = getClient(ctx).Download(ctx, sticker)
-			mime = sticker.MimeType
-		} else {
-			data, err = mc.Bridge.Bot.DownloadMedia(ctx, content.URL, content.File)
-		}
 		content.Info.Width = sticker.Width
 		content.Info.Height = sticker.Height
-	} else {
-		data, err = mc.Bridge.Bot.DownloadMedia(ctx, content.URL, content.File)
-	}
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
-	}
-
-	if mime == "" {
-		mime = http.DetectContentType(data)
-	}
-	if mime == "image/gif" {
-		content.MsgType = event.MsgVideo
-	}
-
-	var mediaType whatsmeow.MediaType
-	var isSticker bool
-	switch content.MsgType {
-	case event.MessageType(event.EventSticker.Type):
-		isSticker = true
-		mediaType = whatsmeow.MediaImage
-		if mime == "video/lottie+json" {
-			// This likely won't work
-			data, err = PackAnimatedSticker(data)
+		if sticker.MimeType == "application/was" {
+			data, err := getClient(ctx).Download(ctx, sticker)
 			if err != nil {
-				return nil, nil, mime, fmt.Errorf("%w (packing animated sticker): %w", bridgev2.ErrMediaConvertFailed, err)
+				return nil, nil, sticker.MimeType, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
 			}
-			mime = "application/was"
-		} else if (mime != "image/webp" || content.Info.Width != content.Info.Height) && mime != "application/was" {
-			var size int
-			data, size, err = mc.convertToWebP(data)
+			resp, err := getClient(ctx).Upload(ctx, data, whatsmeow.MediaImage)
 			if err != nil {
-				if mime != "image/webp" {
-					return nil, nil, "image/webp", fmt.Errorf("%w (to webp): %w", bridgev2.ErrMediaConvertFailed, err)
-				} else {
-					zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to add padding to webp, continuing with original file")
+				zerolog.Ctx(ctx).Debug().Msg("Failed reupload WhatsApp sticker")
+				return nil, nil, sticker.MimeType, fmt.Errorf("%w: %w", bridgev2.ErrMediaReuploadFailed, err)
+			}
+			return &resp, nil, sticker.MimeType, nil
+		}
+	}
+	mime = content.GetInfo().MimeType
+	err := mc.Bridge.Bot.DownloadMediaToFile(ctx, content.URL, content.File, true, func(file *os.File) error {
+		if mime == "" {
+			header, err := io.ReadAll(io.LimitReader(file, 512))
+			if err != nil {
+				return fmt.Errorf("failed to read file header for mime detection: %w", err)
+			}
+			_, err = file.Seek(0, io.SeekStart)
+			if err != nil {
+				return fmt.Errorf("failed to seek file after reading header: %w", err)
+			}
+			mime = http.DetectContentType(header)
+		}
+		if mime == "image/gif" {
+			content.MsgType = event.MsgVideo
+		}
+
+		var mediaType whatsmeow.MediaType
+		var isSticker bool
+		switch content.MsgType {
+		case event.MessageType(event.EventSticker.Type):
+			isSticker = true
+			mediaType = whatsmeow.MediaImage
+			if mime == "video/lottie+json" {
+				// This likely won't work
+				err := PackAnimatedSticker(file)
+				if err != nil {
+					return fmt.Errorf("%w (packing animated sticker): %w", bridgev2.ErrMediaConvertFailed, err)
 				}
-			} else {
-				content.Info.Width = size
-				content.Info.Height = size
-				mime = "image/webp"
+				mime = "application/was"
+			} else if (mime != "image/webp" || content.Info.Width != content.Info.Height) && mime != "application/was" {
+				size, err := convertToWebP(file)
+				if err != nil {
+					if mime != "image/webp" || size == -1 {
+						return fmt.Errorf("%w (to webp): %w", bridgev2.ErrMediaConvertFailed, err)
+					} else {
+						zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to decode webp to add padding, continuing with original file")
+					}
+				} else {
+					content.Info.Width = size
+					content.Info.Height = size
+					mime = "image/webp"
+				}
 			}
-		}
-	case event.MsgImage:
-		mediaType = whatsmeow.MediaImage
-		switch mime {
-		case "image/jpeg":
-			// allowed
-		case "image/webp", "image/png":
-			data, err = mc.convertToJPEG(data)
+		case event.MsgImage:
+			mediaType = whatsmeow.MediaImage
+			switch mime {
+			case "image/jpeg":
+				// allowed
+			case "image/webp", "image/png":
+				err := convertToJPEG(file)
+				if err != nil {
+					return fmt.Errorf("%w (webp to png): %s", bridgev2.ErrMediaConvertFailed, err)
+				}
+				mime = "image/jpeg"
+			default:
+				return fmt.Errorf("%w %s in image message", bridgev2.ErrUnsupportedMediaType, mime)
+			}
+		case event.MsgVideo:
+			replFile, err := convertVideoToMP4(ctx, file, mime)
 			if err != nil {
-				return nil, nil, "image/webp", fmt.Errorf("%w (webp to png): %s", bridgev2.ErrMediaConvertFailed, err)
+				return err
+			} else if replFile != "" {
+				mime = "video/mp4"
+				file, err = os.OpenFile(replFile, os.O_RDWR, 0)
+				defer func() {
+					if file != nil {
+						_ = file.Close()
+					}
+					_ = os.Remove(replFile)
+				}()
+				if err != nil {
+					return fmt.Errorf("failed to open converted video file: %w", err)
+				}
 			}
-			mime = "image/jpeg"
+			mediaType = whatsmeow.MediaVideo
+		case event.MsgAudio:
+			switch mime {
+			case "audio/aac", "audio/mp4", "audio/amr", "audio/mpeg", "audio/ogg; codecs=opus":
+				// Allowed
+			case "audio/ogg":
+				// Hopefully it's opus already
+				mime = "audio/ogg; codecs=opus"
+			default:
+				return fmt.Errorf("%w %s in audio message", bridgev2.ErrUnsupportedMediaType, mime)
+			}
+			mediaType = whatsmeow.MediaAudio
+		case event.MsgFile:
+			fallthrough
 		default:
-			return nil, nil, mime, fmt.Errorf("%w %s in image message", bridgev2.ErrUnsupportedMediaType, mime)
+			mediaType = whatsmeow.MediaDocument
 		}
-	case event.MsgVideo:
-		switch mime {
-		case "video/mp4", "video/3gpp":
-			data, mime, err = convertUnsupportedVideoCodec(ctx, data, mime)
+		// Audio doesn't have thumbnails
+		if mediaType != whatsmeow.MediaAudio {
+			var err error
+			thumbnail, err = mc.downloadThumbnail(ctx, file, content.GetInfo().ThumbnailURL, content.GetInfo().ThumbnailFile, isSticker)
+			if thumbnail == nil && mediaType == whatsmeow.MediaVideo && ffmpeg.Supported() {
+				thumbnail, err = createVideoThumbnail(ctx, file, mime)
+			}
+			// Ignore format errors for non-image files, we don't care about those thumbnails
+			if err != nil && (!errors.Is(err, image.ErrFormat) || mediaType == whatsmeow.MediaImage) {
+				zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to generate thumbnail for image message")
+			}
+			_, err = file.Seek(0, io.SeekStart)
 			if err != nil {
-				return nil, nil, mime, fmt.Errorf("%w (%s to h264): %w", bridgev2.ErrMediaConvertFailed, mime, err)
+				return fmt.Errorf("failed to seek file after generating thumbnail: %w", err)
 			}
-		case "video/webm", "video/quicktime":
-			sourceFormat := "webm"
-			if mime == "video/quicktime" {
-				sourceFormat = "mov"
-			}
-			data, err = ffmpeg.ConvertBytes(ctx, data, ".mp4", []string{"-f", sourceFormat}, []string{
-				"-pix_fmt", "yuv420p", "-c:v", "h264", "-b:v", "2M",
-				"-filter:v", "crop='floor(in_w/2)*2:floor(in_h/2)*2'",
-			}, mime)
-			if err != nil {
-				return nil, nil, mime, fmt.Errorf("%w (%s to mp4): %w", bridgev2.ErrMediaConvertFailed, sourceFormat, err)
-			}
-			mime = "video/mp4"
-		case "image/gif":
-			data, err = ffmpeg.ConvertBytes(ctx, data, ".mp4", []string{"-f", "gif"}, []string{
-				"-pix_fmt", "yuv420p", "-c:v", "h264", "-b:v", "2M", "-movflags", "+faststart",
-				"-filter:v", "crop='floor(in_w/2)*2:floor(in_h/2)*2'",
-			}, mime)
-			if err != nil {
-				return nil, nil, "image/gif", fmt.Errorf("%w (gif to mp4): %w", bridgev2.ErrMediaConvertFailed, err)
-			}
-			mime = "video/mp4"
-		default:
-			return nil, nil, mime, fmt.Errorf("%w %s in video message", bridgev2.ErrUnsupportedMediaType, mime)
 		}
-		mediaType = whatsmeow.MediaVideo
-	case event.MsgAudio:
-		switch mime {
-		case "audio/aac", "audio/mp4", "audio/amr", "audio/mpeg", "audio/ogg; codecs=opus":
-			// Allowed
-		case "audio/ogg":
-			// Hopefully it's opus already
-			mime = "audio/ogg; codecs=opus"
-		default:
-			return nil, nil, mime, fmt.Errorf("%w %s in audio message", bridgev2.ErrUnsupportedMediaType, mime)
+		resp, err := getClient(ctx).UploadReader(ctx, file, file, mediaType)
+		if err != nil {
+			zerolog.Ctx(ctx).Debug().
+				Str("file_name", content.GetFileName()).
+				Str("mime_type", mime).
+				Bool("is_voice_clip", content.MSC3245Voice != nil).
+				Msg("Failed upload media")
+			return fmt.Errorf("%w: %w", bridgev2.ErrMediaReuploadFailed, err)
 		}
-		mediaType = whatsmeow.MediaAudio
-	case event.MsgFile:
-		fallthrough
-	default:
-		mediaType = whatsmeow.MediaDocument
+		uploaded = &resp
+		return nil
+	})
+	if ce, ok := errors.AsType[bridgev2.CallbackError](err); ok {
+		retErr = ce.Wrapped
+	} else if err != nil {
+		retErr = fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
 	}
-
-	uploaded, err := getClient(ctx).Upload(ctx, data, mediaType)
-	if err != nil {
-		zerolog.Ctx(ctx).Debug().
-			Str("file_name", fileName).
-			Str("mime_type", mime).
-			Bool("is_voice_clip", content.MSC3245Voice != nil).
-			Msg("Failed upload media")
-		return nil, nil, "", fmt.Errorf("%w: %w", bridgev2.ErrMediaReuploadFailed, err)
-	}
-	var thumbnail []byte
-	// Audio doesn't have thumbnails
-	if mediaType != whatsmeow.MediaAudio {
-		thumbnail, err = mc.downloadThumbnail(ctx, data, content.GetInfo().ThumbnailURL, content.GetInfo().ThumbnailFile, isSticker)
-		if thumbnail == nil && mediaType == whatsmeow.MediaVideo && ffmpeg.Supported() {
-			thumbnail, err = createVideoThumbnail(ctx, data, mime)
-		}
-		// Ignore format errors for non-image files, we don't care about those thumbnails
-		if err != nil && (!errors.Is(err, image.ErrFormat) || mediaType == whatsmeow.MediaImage) {
-			zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to generate thumbnail for image message")
-		}
-	}
-	return &uploaded, thumbnail, mime, nil
+	return
 }
 
 func parseGeoURI(uri string) (lat, long float64, err error) {
