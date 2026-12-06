@@ -217,6 +217,7 @@ func (wa *WhatsAppClient) HandleMatrixReaction(ctx context.Context, msg *bridgev
 	resp, err := wa.Client.SendMessage(ctx, portalJID, reactionMsg, req)
 	zerolog.Ctx(ctx).Trace().Any("response", resp).Msg("WhatsApp reaction response")
 	return &database.Reaction{
+		MessageID: msg.TargetMessage.ID,
 		Metadata: &waid.ReactionMetadata{
 			SenderDeviceID: wa.JID.Device,
 		},
