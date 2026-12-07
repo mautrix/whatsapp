@@ -394,14 +394,19 @@ const UndecryptableMessageNotice = "Decrypting message from WhatsApp failed, wai
 const RestrictedChatMessageNotice = "This message is in a restricted chat, which WhatsApp only shows on your phone. " +
 	"([learn more](https://faq.whatsapp.com/715385484388016))"
 
+const MuseUndecryptableMessageNotice = "This Meta AI message can only be viewed in WhatsApp on your phone."
+
 var undecryptableMessageContent event.MessageEventContent
 var restrictedChatMessageContent event.MessageEventContent
+var museUndecryptableMessageContent event.MessageEventContent
 
 func init() {
 	undecryptableMessageContent = format.RenderMarkdown(UndecryptableMessageNotice, true, false)
 	undecryptableMessageContent.MsgType = event.MsgNotice
 	restrictedChatMessageContent = format.RenderMarkdown(RestrictedChatMessageNotice, true, false)
 	restrictedChatMessageContent.MsgType = event.MsgNotice
+	museUndecryptableMessageContent = format.RenderMarkdown(MuseUndecryptableMessageNotice, true, false)
+	museUndecryptableMessageContent.MsgType = event.MsgNotice
 }
 
 func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI) (*bridgev2.ConvertedMessage, error) {
@@ -426,6 +431,10 @@ func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *b
 		}
 	case events.UnavailableTypeSenderDrop:
 		content = &restrictedChatMessageContent
+	case "":
+		if isUnreadableMuseMessage(&evt.Info) {
+			content = &museUndecryptableMessageContent
+		}
 	}
 	// TODO thread root for comments
 	return &bridgev2.ConvertedMessage{
