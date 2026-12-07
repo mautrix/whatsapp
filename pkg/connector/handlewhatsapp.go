@@ -466,6 +466,10 @@ func makeHDMediaReplacementEdit(message *waE2E.Message, parentKey *waCommon.Mess
 	}, true
 }
 
+func isUnreadableMuseMessage(info *types.MessageInfo) bool {
+	return !info.IsFromMe && info.Sender.ToNonAD() == types.MuseJID && info.MsgMetaInfo.TargetID != ""
+}
+
 func (wa *WhatsAppClient) handleWAUndecryptableMessage(ctx context.Context, evt *events.UndecryptableMessage) bool {
 	if !wa.ensureAltJIDs(ctx, &evt.Info.MessageSource, true) {
 		return false
@@ -477,6 +481,9 @@ func (wa *WhatsAppClient) handleWAUndecryptableMessage(ctx context.Context, evt 
 		Msg("Received undecryptable WhatsApp message")
 	wa.trackUndecryptable(evt)
 	if evt.DecryptFailMode == events.DecryptFailHide || evt.Info.Category == "peer" {
+		return true
+	}
+	if isUnreadableMuseMessage(&evt.Info) && evt.Info.MsgBotInfo.EditType != "" && evt.Info.MsgBotInfo.EditType != types.EditTypeFirst {
 		return true
 	}
 	if evt.Info.Chat == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast {
