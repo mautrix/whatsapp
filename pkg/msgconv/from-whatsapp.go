@@ -265,6 +265,13 @@ func (mc *MessageConverter) ToMatrix(
 	}
 	mc.addMentions(ctx, contextInfo.GetMentionedJID(), part.Content)
 	mc.addGroupMentions(contextInfo.GetGroupMentions(), part.Content)
+	if contextInfo.GetIsSpoiler() {
+		if part.Extra == nil {
+			part.Extra = map[string]any{}
+		}
+		part.Extra["page.codeberg.everypizza.msc4193.spoiler"] = true
+		part.Extra["town.robin.msc3725.content_warning"] = map[string]any{"type": "town.robin.msc3725.spoiler"}
+	}
 	if contextInfo.GetNonJIDMentions() == 1 {
 		part.Content.Mentions.Room = true
 	}
