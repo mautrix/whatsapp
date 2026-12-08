@@ -35,8 +35,8 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/tidwall/gjson"
 	"go.mau.fi/util/exstrings"
+	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/lottie"
-	"go.mau.fi/util/random"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix"
@@ -354,10 +354,12 @@ func (mc *MessageConverter) convertAnimatedSticker(ctx context.Context, fileInfo
 		err = lottie.Convert(ctx, input, "", &output, c.Target, c.Args.Width, c.Args.Height, strconv.Itoa(c.Args.FPS))
 		return output.Bytes(), nil, nil, err
 	case "webm", "webp":
-		tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("mautrix-whatsapp-lottieconverter-%s.%s", random.String(10), c.Target))
-		defer func() {
-			_ = os.Remove(tmpFile)
-		}()
+		tmpDir, cleanupTemp, err := ffmpeg.CreateTempDirFunc(ctx, "whatsapp-lottieconvert")
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to create temp dir: %w", err)
+		}
+		defer cleanupTemp()
+		tmpFile := filepath.Join(tmpDir, "sticker."+c.Target)
 		thumbnailData, err := lottie.FFmpegConvert(ctx, input, tmpFile, c.Args.Width, c.Args.Height, c.Args.FPS)
 		if err != nil {
 			return nil, nil, nil, err

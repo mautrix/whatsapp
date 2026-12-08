@@ -12,7 +12,7 @@ require (
 	github.com/rs/zerolog v1.35.1
 	github.com/tidwall/gjson v1.21.2
 	github.com/yuin/goldmark v1.8.7
-	go.mau.fi/util v0.11.2-0.20261205180411-7df5ad6d2861
+	go.mau.fi/util v0.11.2-0.20261208185107-21e4fb43c84a
 	go.mau.fi/webp v0.3.0
 	go.mau.fi/whatsmeow v0.0.0-20261127144454-3fe87b230cba
 	golang.org/x/image v0.48.0
@@ -20,7 +20,7 @@ require (
 	golang.org/x/sync v0.25.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
-	maunium.net/go/mautrix v0.33.1-0.20261205133411-249f13e18955
+	maunium.net/go/mautrix v0.33.1-0.20261208162210-dff47b19ac42
 )
 
 require (
