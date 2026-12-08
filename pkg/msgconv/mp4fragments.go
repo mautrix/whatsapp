@@ -6,7 +6,7 @@ import (
 	"io"
 )
 
-func isFragmentedMP4(r io.ReaderAt, size int64) (bool, error) {
+func mp4NeedsRemux(r io.ReaderAt, size int64) (bool, error) {
 	if size < 8 {
 		return false, fmt.Errorf("invalid file size: %d", size)
 	}
@@ -20,6 +20,7 @@ func scanMP4Boxes(
 	inMoov bool,
 ) (bool, error) {
 	var header [16]byte
+	var moovSeen bool
 
 	for offset := start; offset < end; {
 		remaining := end - offset
@@ -78,7 +79,13 @@ func scanMP4Boxes(
 			case "moof":
 				return true, nil
 
+			case "mdat":
+				if !moovSeen {
+					return true, nil
+				}
+
 			case "moov":
+				moovSeen = true
 				fragmented, err := scanMP4Boxes(
 					r,
 					offset+int64(headerSize),
