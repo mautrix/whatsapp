@@ -1,4 +1,4 @@
--- v0 -> v12 (compatible with v3+): Latest revision
+-- v0 -> v13 (compatible with v3+): Latest revision
 
 CREATE TABLE whatsapp_poll_option_id (
     bridge_id TEXT  NOT NULL,
@@ -27,6 +27,7 @@ CREATE TABLE whatsapp_history_sync_conversation (
     marked_as_unread             BOOLEAN,
     unread_count                 INTEGER,
     synced_login_ts              BIGINT,
+    history_chat_jid             TEXT,
 
     PRIMARY KEY (bridge_id, user_login_id, chat_jid),
     CONSTRAINT whatsapp_history_sync_conversation_user_login_fkey FOREIGN KEY (bridge_id, user_login_id)

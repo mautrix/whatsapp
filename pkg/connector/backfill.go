@@ -332,6 +332,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 		} else {
 			totalMessageCount += len(conv.GetMessages())
 		}
+		var historyJID types.JID
 		if jid == types.MetaAIJID {
 			jid = types.NewMetaAIJID
 		} else if jid.Server == types.DefaultUserServer && pnToLID != nil {
@@ -342,6 +343,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 					Stringer("lid", lid).
 					Stringer("pn", jid).
 					Msg("Rerouting phone number DM to LID in history sync")
+				historyJID = jid
 				jid = lid
 			}
 		}
@@ -441,7 +443,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 			Msg("Collected messages to save from history sync conversation")
 
 		if len(messages) > 0 {
-			err = wa.Main.DB.Conversation.Put(ctx, wadb.NewConversation(wa.UserLogin.ID, jid, conv, firstItemTime))
+			err = wa.Main.DB.Conversation.Put(ctx, wadb.NewConversation(wa.UserLogin.ID, jid, historyJID, conv, firstItemTime))
 			if err != nil {
 				if stopOnError {
 					return fmt.Errorf("failed to save conversation metadata for %s: %w", jid, err)
@@ -673,7 +675,7 @@ func (wa *WhatsAppClient) FetchMessages(ctx context.Context, params bridgev2.Fet
 				Forward:               params.Forward,
 			}, nil
 		} else if hasMore {
-			return wa.fetchMessagesFromPhone(ctx, portalJID, params)
+			return wa.fetchMessagesFromPhone(ctx, portalJID, conv, params)
 		}
 		return &bridgev2.FetchMessagesResponse{
 			HasMore: false,
@@ -847,7 +849,7 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 	}, nil
 }
 
-func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID types.JID, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
+func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID types.JID, conv *wadb.Conversation, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	if params.AnchorMessage == nil {
 		return nil, fmt.Errorf("anchor message is required to fetch messages from phone")
 	}
@@ -866,6 +868,10 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		}
 	}
 
+	requestChat := portalJID
+	if !conv.HistoryChatJID.IsEmpty() {
+		requestChat = conv.HistoryChatJID
+	}
 	msgID := wa.Client.GenerateMessageID()
 	if !wa.startOnDemandHistorySyncRequest(ctx, portalJID, msgID) {
 		return &bridgev2.FetchMessagesResponse{
@@ -875,7 +881,7 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 	}
 	anchorInfo := &types.MessageInfo{
 		MessageSource: types.MessageSource{
-			Chat:     portalJID,
+			Chat:     requestChat,
 			Sender:   parsed.Sender,
 			IsFromMe: wa.IsOwnJID(parsed.Sender),
 			IsGroup:  parsed.Chat.Server == types.GroupServer,
@@ -883,13 +889,14 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		ID:        parsed.ID,
 		Timestamp: anchor.Timestamp,
 	}
-	if cursorAnchor := parseOnDemandAnchorCursor(params.Cursor, portalJID); cursorAnchor != nil && !cursorAnchor.Timestamp.After(anchorInfo.Timestamp) {
+	if cursorAnchor := parseOnDemandAnchorCursor(params.Cursor, requestChat); cursorAnchor != nil && !cursorAnchor.Timestamp.After(anchorInfo.Timestamp) {
 		anchorInfo = cursorAnchor
 	}
 	reqData := wa.Client.BuildHistorySyncRequest(anchorInfo, 50)
 	zerolog.Ctx(ctx).Debug().
 		Str("request_msg_id", msgID).
 		Stringer("portal_jid", portalJID).
+		Stringer("request_chat_jid", requestChat).
 		Any("anchor_msg_parsed", parsed).
 		Any("request_data", reqData).
 		Msg("Sending history sync request")
@@ -913,7 +920,7 @@ func makeOnDemandAnchorCursor(msg *waWeb.WebMessageInfo) networkid.PaginationCur
 	return networkid.PaginationCursor(fmt.Sprintf("%d:%t:%s", msg.GetMessageTimestamp(), msg.GetKey().GetFromMe(), msg.GetKey().GetID()))
 }
 
-func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, portalJID types.JID) *types.MessageInfo {
+func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, chatJID types.JID) *types.MessageInfo {
 	tsStr, rest, ok := strings.Cut(string(cursor), ":")
 	if !ok {
 		return nil
@@ -925,9 +932,9 @@ func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, portalJID type
 	}
 	return &types.MessageInfo{
 		MessageSource: types.MessageSource{
-			Chat:     portalJID,
+			Chat:     chatJID,
 			IsFromMe: fromMeStr == "true",
-			IsGroup:  portalJID.Server == types.GroupServer,
+			IsGroup:  chatJID.Server == types.GroupServer,
 		},
 		ID:        msgID,
 		Timestamp: time.Unix(ts, 0),
