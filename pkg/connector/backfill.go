@@ -871,6 +871,8 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 	requestChat := portalJID
 	if !conv.HistoryChatJID.IsEmpty() {
 		requestChat = conv.HistoryChatJID
+	} else if portalJID.Server == types.HiddenUserServer && parsed.Chat.Server == types.DefaultUserServer {
+		requestChat = parsed.Chat
 	}
 	msgID := wa.Client.GenerateMessageID()
 	if !wa.startOnDemandHistorySyncRequest(ctx, portalJID, msgID) {
@@ -998,6 +1000,10 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 					Stringer("lid", lid).
 					Stringer("pn", portalJID).
 					Msg("Rerouting phone number DM to LID in on-demand history sync")
+				err = wa.Main.DB.Conversation.SetHistoryChatJID(ctx, wa.UserLogin.ID, lid, portalJID)
+				if err != nil {
+					zerolog.Ctx(ctx).Err(err).Stringer("lid", lid).Msg("Failed to save history chat JID for on-demand history sync")
+				}
 				portalJID = lid
 			}
 		}

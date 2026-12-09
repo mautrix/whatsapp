@@ -120,6 +120,11 @@ const (
 		SET synced_login_ts=$4
 		WHERE bridge_id=$1 AND user_login_id=$2 AND chat_jid=$3
 	`
+	setConversationHistoryChatJID = `
+		UPDATE whatsapp_history_sync_conversation
+		SET history_chat_jid=$4
+		WHERE bridge_id=$1 AND user_login_id=$2 AND chat_jid=$3
+	`
 )
 
 func (cq *ConversationQuery) Put(ctx context.Context, conv *Conversation) error {
@@ -140,6 +145,10 @@ func (cq *ConversationQuery) GetRecent(
 
 func (cq *ConversationQuery) MarkSynced(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID, loginTS jsontime.Unix) error {
 	return cq.Exec(ctx, markConversationSynced, cq.BridgeID, loginID, chatJID, loginTS)
+}
+
+func (cq *ConversationQuery) SetHistoryChatJID(ctx context.Context, loginID networkid.UserLoginID, chatJID, historyChatJID types.JID) error {
+	return cq.Exec(ctx, setConversationHistoryChatJID, cq.BridgeID, loginID, chatJID, historyChatJID)
 }
 
 func (cq *ConversationQuery) Get(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID) (*Conversation, error) {
