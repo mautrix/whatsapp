@@ -346,6 +346,8 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 				historyJID = jid
 				jid = lid
 			}
+		} else if jid.Server == types.HiddenUserServer {
+			historyJID = jid
 		}
 		log.UpdateContext(func(c zerolog.Context) zerolog.Context {
 			return c.Stringer("chat_jid", jid)
@@ -873,6 +875,13 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		requestChat = conv.HistoryChatJID
 	} else if portalJID.Server == types.HiddenUserServer && parsed.Chat.Server == types.DefaultUserServer {
 		requestChat = parsed.Chat
+	} else if portalJID.Server == types.HiddenUserServer {
+		pn, err := wa.GetStore().LIDs.GetPNForLID(ctx, portalJID)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Stringer("lid", portalJID).Msg("Failed to get phone number for on-demand history sync request")
+		} else if !pn.IsEmpty() {
+			requestChat = pn
+		}
 	}
 	msgID := wa.Client.GenerateMessageID()
 	if !wa.startOnDemandHistorySyncRequest(ctx, portalJID, msgID) {
