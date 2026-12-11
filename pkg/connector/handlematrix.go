@@ -659,6 +659,20 @@ func (wa *WhatsAppClient) HandleRoomTag(ctx context.Context, msg *bridgev2.Matri
 	}
 	defer wa.mcTrack(msg, time.Now(), &retErr)
 	_, isFavorite := msg.Content.Tags[event.RoomTagFavourite]
+	if wa.Main.Config.ArchiveTag != "" {
+		_, isArchived := msg.Content.Tags[wa.Main.Config.ArchiveTag]
+		if isArchived != wa.getChatSettings(ctx, chatJID).Archived {
+			lastTS, lastKey, err := wa.getLastMessageInfo(ctx, chatJID, msg.Portal.PortalKey)
+			if err != nil {
+				return err
+			}
+			err = wa.Client.SendAppState(ctx, appstate.BuildArchive(chatJID, isArchived, lastTS, lastKey))
+			if err != nil || isArchived {
+				// Archiving also unpins the chat.
+				return err
+			}
+		}
+	}
 	return wa.Client.SendAppState(ctx, appstate.BuildPin(chatJID, isFavorite))
 }
 
