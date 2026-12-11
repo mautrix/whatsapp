@@ -151,7 +151,7 @@ func (wa *WhatsAppConnector) Start(ctx context.Context) error {
 	if err != nil {
 		return bridgev2.DBUpgradeError{Err: err, Section: "whatsmeow"}
 	}
-	if !wa.Bridge.Background {
+	if !wa.Bridge.Background && wa.Bridge.DB.Dialect == dbutil.Postgres {
 		err = wa.DeviceStore.LIDMap.FillCache(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to fill LID cache: %w", err)
