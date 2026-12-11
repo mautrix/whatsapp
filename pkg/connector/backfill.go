@@ -985,11 +985,12 @@ func (wa *WhatsAppClient) checkOnDemandHistorySyncResponse(portalJID types.JID, 
 	now := time.Now()
 	if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; !inFlight || req.ID != msgID || now.Before(wa.onDemandHistorySyncDisabledUntil) {
 		return
-	} else if wa.onDemandHistorySyncFailures == 0 {
+	} else if wa.onDemandHistorySyncFailures == 0 || now.Sub(wa.onDemandHistorySyncFirstFailure) >= onDemandHistorySyncCooldown {
+		wa.onDemandHistorySyncFailures = 0
 		wa.onDemandHistorySyncFirstFailure = now
 	}
 	wa.onDemandHistorySyncFailures++
-	if wa.onDemandHistorySyncFailures >= onDemandHistorySyncFailureLimit && now.Sub(wa.onDemandHistorySyncFirstFailure) < onDemandHistorySyncCooldown {
+	if wa.onDemandHistorySyncFailures >= onDemandHistorySyncFailureLimit {
 		wa.onDemandHistorySyncDisabledUntil = now.Add(onDemandHistorySyncCooldown)
 		wa.onDemandHistorySyncFailures = 0
 		wa.UserLogin.Log.Warn().
