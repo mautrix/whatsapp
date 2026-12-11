@@ -229,6 +229,12 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &evt.Info, evt.isViewOnce(), false, previouslyConvertedPart,
 	)
 	evt.addMuseProfile(portal, cm)
+	if !evt.isUndecryptableUpsertSubEvent && existing[0].Metadata.(*waid.MessageMetadata).FromHistoryBundle {
+		err := evt.wa.addHistoryBundleProfile(ctx, evt.MessageInfoWrapper.GetSender().Sender, cm)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if evt.isUndecryptableUpsertSubEvent && isFailedMedia(cm) {
 		evt.postHandle = func() {
 			evt.wa.processFailedMedia(ctx, portal.PortalKey, evt.GetID(), cm, false)
@@ -246,6 +252,33 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 	return &bridgev2.ConvertedEdit{
 		ModifiedParts: []*bridgev2.ConvertedEditPart{editPart},
 	}, nil
+}
+
+func (evt *WAMessageEvent) GetSender() bridgev2.EventSender {
+	sender := evt.MessageInfoWrapper.GetSender()
+	if (evt.parsedMessageType == "edit" || evt.parsedMessageType == "revoke") && evt.isOwnHistoryBundleMessage() {
+		if evt.parsedMessageType == "edit" {
+			sender.ForceEditOrigSender = true
+		} else {
+			sender = bridgev2.EventSender{}
+		}
+	}
+	return sender
+}
+
+func (evt *WAMessageEvent) isOwnHistoryBundleMessage() bool {
+	target := evt.GetTargetMessage()
+	parsed, err := waid.ParseMessageID(target)
+	if err != nil || (parsed.Sender.ToNonAD() != evt.Info.Sender.ToNonAD() && parsed.Sender.ToNonAD() != evt.Info.SenderAlt.ToNonAD()) {
+		return false
+	}
+	ctx := evt.wa.Main.Bridge.BackgroundCtx
+	msg, err := evt.wa.Main.Bridge.DB.Message.GetFirstPartByID(ctx, evt.wa.makeWAPortalKey(evt.Info.Chat).Receiver, target)
+	if err != nil || msg == nil {
+		return false
+	}
+	meta, ok := msg.Metadata.(*waid.MessageMetadata)
+	return ok && meta.FromHistoryBundle
 }
 
 func (evt *WAMessageEvent) GetTargetMessage() networkid.MessageID {
