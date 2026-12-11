@@ -47,7 +47,6 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 	w := &WhatsAppClient{
 		Main:      wa,
 		UserLogin: login,
-		MC:        noopMCInstance,
 
 		historySyncWakeup:         make(chan struct{}, 1),
 		historySyncQueued:         exsync.NewMap[types.JID, time.Time](),
@@ -112,7 +111,8 @@ type WhatsAppClient struct {
 	Device    *store.Device
 	JID       types.JID
 	LID       types.JID
-	MC        mClient
+	mc        atomic.Pointer[mClient]
+	mcLock    sync.Mutex
 
 	historySyncWakeup  chan struct{}
 	historySyncQueued  *exsync.Map[types.JID, time.Time]
@@ -268,6 +268,7 @@ func (wa *WhatsAppClient) connect(ctx context.Context) bool {
 	wa.Client.BackgroundEventCtx = wa.UserLogin.Log.WithContext(wa.Main.Bridge.BackgroundCtx)
 	zerolog.Ctx(ctx).Debug().Msg("Connecting to WhatsApp")
 	if err := wa.Client.ConnectContext(ctx); err != nil {
+		wa.closeMC()
 		wa.callStopLoops()
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to connect to WhatsApp")
 		state := status.BridgeState{
@@ -422,6 +423,7 @@ func (wa *WhatsAppClient) callStopLoops() {
 }
 
 func (wa *WhatsAppClient) Disconnect() {
+	wa.closeMC()
 	wa.callStopLoops()
 	if cli := wa.Client; cli != nil {
 		cli.Disconnect()
