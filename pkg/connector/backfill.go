@@ -126,6 +126,9 @@ func (wa *WhatsAppClient) saveWAHistorySyncNotification(ctx context.Context, evt
 		wa.UserLogin.Log.Err(err).Msg("Failed to store history sync notification in queue")
 		return
 	}
+	if evt.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
+		wa.finishOnDemandHistorySyncRequest(evt.GetPeerDataRequestSessionID())
+	}
 	wa.UserLogin.Log.Debug().
 		Stringer("sync_type", evt.GetSyncType()).
 		Uint32("chunk_order", evt.GetChunkOrder()).
@@ -200,7 +203,6 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 		return
 	}
 	if blob.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
-		wa.finishOnDemandHistorySyncRequest(evt.GetPeerDataRequestSessionID())
 		wa.handleOnDemandHistorySync(ctx, blob)
 		if err = wa.Main.DB.HSNotif.Delete(ctx, rowid); err != nil {
 			log.Err(err).Msg("Failed to delete queued on-demand history sync notification")
@@ -912,6 +914,9 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		wa.onDemandHistorySyncLock.Unlock()
 		return nil, fmt.Errorf("failed to send history sync request: %w", err)
 	}
+	time.AfterFunc(onDemandHistorySyncResponseTimeout, func() {
+		wa.checkOnDemandHistorySyncResponse(portalJID, msgID)
+	})
 	return &bridgev2.FetchMessagesResponse{
 		HasMore: true,
 		Pending: true,
@@ -973,9 +978,6 @@ func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, p
 		return false
 	}
 	wa.onDemandHistorySyncRequests[portalJID] = onDemandHistorySyncRequest{ID: msgID, SentAt: time.Now()}
-	time.AfterFunc(onDemandHistorySyncResponseTimeout, func() {
-		wa.checkOnDemandHistorySyncResponse(portalJID, msgID)
-	})
 	return true
 }
 
