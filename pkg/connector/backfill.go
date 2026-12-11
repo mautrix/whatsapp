@@ -127,7 +127,7 @@ func (wa *WhatsAppClient) saveWAHistorySyncNotification(ctx context.Context, evt
 		return
 	}
 	if evt.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
-		wa.finishOnDemandHistorySyncRequest(evt.GetPeerDataRequestSessionID())
+		wa.markOnDemandHistorySyncRequestAnswered(evt.GetPeerDataRequestSessionID())
 	}
 	wa.UserLogin.Log.Debug().
 		Stringer("sync_type", evt.GetSyncType()).
@@ -203,6 +203,7 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 		return
 	}
 	if blob.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
+		wa.finishOnDemandHistorySyncRequest(evt.GetPeerDataRequestSessionID())
 		wa.handleOnDemandHistorySync(ctx, blob)
 		if err = wa.Main.DB.HSNotif.Delete(ctx, rowid); err != nil {
 			log.Err(err).Msg("Failed to delete queued on-demand history sync notification")
@@ -949,8 +950,9 @@ func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, chatJID types.
 }
 
 type onDemandHistorySyncRequest struct {
-	ID     types.MessageID
-	SentAt time.Time
+	ID       types.MessageID
+	SentAt   time.Time
+	Answered bool
 }
 
 const (
@@ -985,7 +987,7 @@ func (wa *WhatsAppClient) checkOnDemandHistorySyncResponse(portalJID types.JID, 
 	wa.onDemandHistorySyncLock.Lock()
 	defer wa.onDemandHistorySyncLock.Unlock()
 	now := time.Now()
-	if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; !inFlight || req.ID != msgID || now.Before(wa.onDemandHistorySyncDisabledUntil) {
+	if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; !inFlight || req.ID != msgID || req.Answered || now.Before(wa.onDemandHistorySyncDisabledUntil) {
 		return
 	} else if wa.onDemandHistorySyncFailures == 0 || now.Sub(wa.onDemandHistorySyncFirstFailure) >= onDemandHistorySyncCooldown {
 		wa.onDemandHistorySyncFailures = 0
@@ -1001,6 +1003,19 @@ func (wa *WhatsAppClient) checkOnDemandHistorySyncResponse(portalJID types.JID, 
 	}
 }
 
+func (wa *WhatsAppClient) markOnDemandHistorySyncRequestAnswered(sessionID string) {
+	wa.onDemandHistorySyncLock.Lock()
+	defer wa.onDemandHistorySyncLock.Unlock()
+	for chatJID, req := range wa.onDemandHistorySyncRequests {
+		if req.ID == sessionID {
+			req.Answered = true
+			wa.onDemandHistorySyncRequests[chatJID] = req
+		}
+	}
+	wa.onDemandHistorySyncFailures = 0
+	wa.onDemandHistorySyncDisabledUntil = time.Time{}
+}
+
 func (wa *WhatsAppClient) finishOnDemandHistorySyncRequest(sessionID string) {
 	wa.onDemandHistorySyncLock.Lock()
 	defer wa.onDemandHistorySyncLock.Unlock()
@@ -1009,8 +1024,6 @@ func (wa *WhatsAppClient) finishOnDemandHistorySyncRequest(sessionID string) {
 			delete(wa.onDemandHistorySyncRequests, chatJID)
 		}
 	}
-	wa.onDemandHistorySyncFailures = 0
-	wa.onDemandHistorySyncDisabledUntil = time.Time{}
 }
 
 func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *waHistorySync.HistorySync) {
