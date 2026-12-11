@@ -343,6 +343,9 @@ func (wa *WhatsAppClient) HandleMatrixReadReceipt(ctx context.Context, receipt *
 		Msg("Handling read receipt")
 	messagesToRead := make(map[types.JID][]string)
 	for _, msg := range messages {
+		if msg.PartID != "" {
+			continue
+		}
 		parsed, err := waid.ParseMessageID(msg.ID)
 		if err != nil {
 			continue

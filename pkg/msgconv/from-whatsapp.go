@@ -48,6 +48,7 @@ const (
 	contextKeyClient contextKey = iota
 	contextKeyIntent
 	contextKeyPortal
+	contextKeyPartID
 	ContextKeyEditTargetID
 )
 
@@ -66,6 +67,11 @@ func getPortal(ctx context.Context) *bridgev2.Portal {
 func getEditTargetID(ctx context.Context) types.MessageID {
 	editID, _ := ctx.Value(ContextKeyEditTargetID).(types.MessageID)
 	return editID
+}
+
+func getPartID(ctx context.Context) networkid.PartID {
+	partID, _ := ctx.Value(contextKeyPartID).(networkid.PartID)
+	return partID
 }
 
 func (mc *MessageConverter) getBasicUserInfo(ctx context.Context, user types.JID) (id.UserID, string, error) {
@@ -156,6 +162,7 @@ func (mc *MessageConverter) ToMatrix(
 	ctx = context.WithValue(ctx, contextKeyIntent, intent)
 	ctx = context.WithValue(ctx, contextKeyPortal, portal)
 	var part *bridgev2.ConvertedMessagePart
+	var extraParts []*bridgev2.ConvertedMessagePart
 	var contextInfo *waE2E.ContextInfo
 	switch {
 	case waMsg.Conversation != nil, waMsg.ExtendedTextMessage != nil:
@@ -210,6 +217,14 @@ func (mc *MessageConverter) ToMatrix(
 		part, contextInfo = mc.convertMediaMessage(ctx, waMsg.ImageMessage, "photo", info, isViewOnce, previouslyConvertedPart)
 	case waMsg.StickerMessage != nil:
 		part, contextInfo = mc.convertMediaMessage(ctx, waMsg.StickerMessage, "sticker", info, isViewOnce, previouslyConvertedPart)
+		if audioMsg := waMsg.StickerMessage.GetAudioMessage(); audioMsg != nil {
+			audioPartID := networkid.PartID("audio")
+			audioPart, _ := mc.convertMediaMessage(context.WithValue(ctx, contextKeyPartID, audioPartID), audioMsg, "sticker sound", info, isViewOnce, nil)
+			if audioPart.Content.MsgType == event.MsgAudio {
+				audioPart.ID = audioPartID
+				extraParts = append(extraParts, audioPart)
+			}
+		}
 	case waMsg.VideoMessage != nil:
 		part, contextInfo = mc.convertMediaMessage(ctx, waMsg.VideoMessage, "video attachment", info, isViewOnce, previouslyConvertedPart)
 	case waMsg.PtvMessage != nil:
@@ -256,18 +271,23 @@ func (mc *MessageConverter) ToMatrix(
 		part, contextInfo = mc.convertUnknownMessage(ctx, rawWaMsg)
 	}
 
-	part.Content.Mentions = &event.Mentions{}
-	if part.DBMetadata == nil {
-		part.DBMetadata = &waid.MessageMetadata{}
+	cm := &bridgev2.ConvertedMessage{
+		Parts: append([]*bridgev2.ConvertedMessagePart{part}, extraParts...),
 	}
-	dbMeta := part.DBMetadata.(*waid.MessageMetadata)
-	dbMeta.SenderDeviceID = info.Sender.Device
-	if info.IsIncomingBroadcast() {
-		dbMeta.BroadcastListJID = &info.Chat
-		if part.Extra == nil {
-			part.Extra = map[string]any{}
+	for _, cmPart := range cm.Parts {
+		cmPart.Content.Mentions = &event.Mentions{}
+		if cmPart.DBMetadata == nil {
+			cmPart.DBMetadata = &waid.MessageMetadata{}
 		}
-		part.Extra["fi.mau.whatsapp.source_broadcast_list"] = info.Chat.String()
+		dbMeta := cmPart.DBMetadata.(*waid.MessageMetadata)
+		dbMeta.SenderDeviceID = info.Sender.Device
+		if info.IsIncomingBroadcast() {
+			dbMeta.BroadcastListJID = &info.Chat
+			if cmPart.Extra == nil {
+				cmPart.Extra = map[string]any{}
+			}
+			cmPart.Extra["fi.mau.whatsapp.source_broadcast_list"] = info.Chat.String()
+		}
 	}
 	mc.addMentions(ctx, contextInfo.GetMentionedJID(), part.Content)
 	mc.addGroupMentions(contextInfo.GetGroupMentions(), part.Content)
@@ -282,9 +302,6 @@ func (mc *MessageConverter) ToMatrix(
 		part.Content.Mentions.Room = true
 	}
 
-	cm := &bridgev2.ConvertedMessage{
-		Parts: []*bridgev2.ConvertedMessagePart{part},
-	}
 	if contextInfo.GetExpiration() > 0 {
 		cm.Disappear.Timer = time.Duration(contextInfo.GetExpiration()) * time.Second
 		cm.Disappear.Type = event.DisappearingTypeAfterSend

@@ -17,6 +17,7 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -243,9 +244,16 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		}
 		editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
 	}
-	return &bridgev2.ConvertedEdit{
+	edit := &bridgev2.ConvertedEdit{
 		ModifiedParts: []*bridgev2.ConvertedEditPart{editPart},
-	}, nil
+	}
+	if len(cm.Parts) > len(existing) {
+		edit.AddedParts = &bridgev2.ConvertedMessage{
+			Parts:     cm.Parts[len(existing):],
+			Disappear: cm.Disappear,
+		}
+	}
+	return edit, nil
 }
 
 func (evt *WAMessageEvent) GetTargetMessage() networkid.MessageID {
@@ -521,6 +529,9 @@ func (evt *WAMediaRetry) makeErrorEdit(part *database.Message, meta *msgconv.Pre
 }
 
 func (evt *WAMediaRetry) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message) (*bridgev2.ConvertedEdit, error) {
+	slices.SortFunc(existing, func(a, b *database.Message) int {
+		return cmp.Compare(a.PartID, b.PartID)
+	})
 	meta := existing[0].Metadata.(*waid.MessageMetadata)
 	if meta.DirectMediaMeta != nil {
 		evt.wa.receiveDirectMediaRetry(ctx, existing[0], evt.MediaRetry)
