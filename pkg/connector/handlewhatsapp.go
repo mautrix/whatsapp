@@ -127,9 +127,9 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 	case *events.Mute:
 		success = wa.handleWAMute(evt)
 	case *events.Archive:
-		success = wa.handleWAArchive(evt)
+		success = wa.handleWAArchive(ctx, evt)
 	case *events.Pin:
-		success = wa.handleWAPin(evt)
+		success = wa.handleWAPin(ctx, evt)
 
 	case *events.HistorySync:
 		wa.UserLogin.Log.Warn().Msg("Unexpected history sync event received")
@@ -976,9 +976,25 @@ func (wa *WhatsAppClient) handleWAMute(evt *events.Mute) bool {
 	})
 }
 
-func (wa *WhatsAppClient) handleWAArchive(evt *events.Archive) bool {
+func (wa *WhatsAppClient) handleWAArchive(ctx context.Context, evt *events.Archive) bool {
 	var tag event.RoomTag
 	if evt.Action.GetArchived() {
+		tag = wa.Main.Config.ArchiveTag
+	} else if wa.getChatSettings(ctx, evt.JID).Pinned {
+		tag = wa.Main.Config.PinnedTag
+	}
+	return wa.handleWAUserLocalPortalInfo(evt.JID, evt.Timestamp, &bridgev2.UserLocalPortalInfo{
+		Tag: &tag,
+	})
+}
+
+func (wa *WhatsAppClient) handleWAPin(ctx context.Context, evt *events.Pin) bool {
+	var tag event.RoomTag
+	if evt.Action.GetPinned() {
+		tag = wa.Main.Config.PinnedTag
+	} else if wa.getChatSettings(ctx, evt.JID).Archived {
+		// Archiving a chat also unpins it in the same app state patch,
+		// which must not remove the archive tag.
 		tag = wa.Main.Config.ArchiveTag
 	}
 	return wa.handleWAUserLocalPortalInfo(evt.JID, evt.Timestamp, &bridgev2.UserLocalPortalInfo{
@@ -986,14 +1002,12 @@ func (wa *WhatsAppClient) handleWAArchive(evt *events.Archive) bool {
 	})
 }
 
-func (wa *WhatsAppClient) handleWAPin(evt *events.Pin) bool {
-	var tag event.RoomTag
-	if evt.Action.GetPinned() {
-		tag = wa.Main.Config.PinnedTag
+func (wa *WhatsAppClient) getChatSettings(ctx context.Context, jid types.JID) types.LocalChatSettings {
+	settings, err := wa.GetStore().ChatSettings.GetChatSettings(ctx, jid)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Stringer("chat_jid", jid).Msg("Failed to get chat settings")
 	}
-	return wa.handleWAUserLocalPortalInfo(evt.JID, evt.Timestamp, &bridgev2.UserLocalPortalInfo{
-		Tag: &tag,
-	})
+	return settings
 }
 
 func (wa *WhatsAppClient) handleWAAppStateSyncComplete(ctx context.Context, evt *events.AppStateSyncComplete) {
