@@ -199,9 +199,9 @@ func (mc *MessageConverter) ToMatrix(
 	case waMsg.PinInChatMessage != nil:
 		part, contextInfo = mc.convertPinInChatMessage(ctx, info, waMsg.PinInChatMessage)
 	case waMsg.StatusMentionMessage != nil:
-		part, contextInfo = mc.convertStatusMentionMessage(ctx, info, waMsg.StatusMentionMessage, false)
+		part, contextInfo = mc.convertStatusMentionMessage(ctx, info, waMsg.StatusMentionMessage)
 	case waMsg.GroupStatusMentionMessage != nil:
-		part, contextInfo = mc.convertStatusMentionMessage(ctx, info, waMsg.GroupStatusMentionMessage, true)
+		part, contextInfo = mc.convertStatusMentionMessage(ctx, info, waMsg.GroupStatusMentionMessage)
 	case waMsg.KeepInChatMessage != nil:
 		part, contextInfo = mc.convertKeepInChatMessage(ctx, waMsg.KeepInChatMessage)
 	case waMsg.RichResponseMessage != nil:

@@ -360,18 +360,7 @@ func (mc *MessageConverter) convertPinInChatMessage(ctx context.Context, info *t
 	}, contextInfo
 }
 
-func (mc *MessageConverter) convertStatusMentionMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.FutureProofMessage, isGroup bool) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
-	var body string
-	switch {
-	case isGroup && info.IsFromMe:
-		body = "Mentioned this group in your status"
-	case isGroup:
-		body = "Mentioned this group in their status"
-	case info.IsFromMe:
-		body = "Mentioned them in your status"
-	default:
-		body = "Mentioned you in their status"
-	}
+func (mc *MessageConverter) convertStatusMentionMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.FutureProofMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	var contextInfo *waE2E.ContextInfo
 	if statusID := msg.GetMessage().GetProtocolMessage().GetKey().GetID(); statusID != "" {
 		contextInfo = &waE2E.ContextInfo{
@@ -385,7 +374,7 @@ func (mc *MessageConverter) convertStatusMentionMessage(ctx context.Context, inf
 		Type: event.EventMessage,
 		Content: &event.MessageEventContent{
 			MsgType: event.MsgNotice,
-			Body:    body,
+			Body:    "Mentioned this chat in a status",
 		},
 	}, contextInfo
 }
