@@ -360,6 +360,25 @@ func (mc *MessageConverter) convertPinInChatMessage(ctx context.Context, info *t
 	}, contextInfo
 }
 
+func (mc *MessageConverter) convertStatusMentionMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.FutureProofMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
+	var contextInfo *waE2E.ContextInfo
+	if statusID := msg.GetMessage().GetProtocolMessage().GetKey().GetID(); statusID != "" {
+		contextInfo = &waE2E.ContextInfo{
+			StanzaID:    proto.String(statusID),
+			Participant: proto.String(info.Sender.ToNonAD().String()),
+			RemoteJID:   proto.String(types.StatusBroadcastJID.String()),
+		}
+	}
+
+	return &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType: event.MsgNotice,
+			Body:    "Mentioned this chat in a status",
+		},
+	}, contextInfo
+}
+
 func (mc *MessageConverter) convertKeepInChatMessage(ctx context.Context, msg *waE2E.KeepInChatMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	body := "Kept a message"
 	if msg.GetKeepType() == waE2E.KeepType_UNDO_KEEP_FOR_ALL {
