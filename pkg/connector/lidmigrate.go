@@ -74,6 +74,26 @@ func (wa *WhatsAppClient) FindAltTargetMessage(ctx context.Context, targetMsg ne
 	return
 }
 
+func (wa *WhatsAppClient) FindAltPortalKeys(ctx context.Context, portalKey networkid.PortalKey) ([]networkid.PortalKey, error) {
+	parsed, err := waid.ParsePortalID(portalKey.ID)
+	if err != nil {
+		return nil, err
+	}
+	var altChat types.JID
+	if parsed.Server == types.HiddenUserServer {
+		altChat, err = wa.GetStore().LIDs.GetPNForLID(ctx, parsed)
+		if err != nil {
+			return nil, err
+		}
+	} else if parsed == types.NewMetaAIJID {
+		altChat = types.MetaAIJID
+	}
+	if altChat.IsEmpty() {
+		return nil, nil
+	}
+	return []networkid.PortalKey{{ID: waid.MakePortalID(altChat), Receiver: portalKey.Receiver}}, nil
+}
+
 func (wa *WhatsAppClient) checkAllPhonesInMessage(ctx context.Context, info *types.MessageSource) (ok bool) {
 	for _, jid := range []types.JID{info.Sender, info.SenderAlt, info.Chat, info.RecipientAlt, info.BroadcastListOwner} {
 		if !wa.reIDPhoneDMToLIDIfNeeded(ctx, jid) {
