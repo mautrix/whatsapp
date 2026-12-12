@@ -72,7 +72,15 @@ func (mc *MessageConverter) PollStartToWhatsApp(
 	if maxAnswers >= len(content.PollStart.Answers) || maxAnswers < 0 {
 		maxAnswers = 0
 	}
-	contextInfo := mc.generateContextInfo(ctx, replyTo, content.RelatesTo, portal, nil, mc.allowRoomMention(ctx, portal, origSender, content.Mentions))
+	contextInfo := mc.generateContextInfo(
+		ctx,
+		replyTo,
+		content.RelatesTo,
+		portal,
+		nil,
+		mc.allowRoomMention(ctx, portal, origSender, content.Mentions),
+		false,
+	)
 	var question string
 	question, contextInfo.MentionedJID = mc.msc1767ToWhatsApp(ctx, content.PollStart.Question, content.Mentions)
 	question = roomMentionToWhatsApp(question, contextInfo)

@@ -60,6 +60,7 @@ func (mc *MessageConverter) generateContextInfo(
 	portal *bridgev2.Portal,
 	perMessageTimer *event.BeeperDisappearingTimer,
 	roomMention bool,
+	forwarded bool,
 ) *waE2E.ContextInfo {
 	contextInfo := &waE2E.ContextInfo{}
 	if replyTo != nil {
@@ -91,6 +92,9 @@ func (mc *MessageConverter) generateContextInfo(
 	}
 	if roomMention {
 		contextInfo.NonJIDMentions = proto.Uint32(1)
+	}
+	if forwarded {
+		contextInfo.IsForwarded = new(true)
 	}
 	return contextInfo
 }
@@ -166,9 +170,22 @@ func (mc *MessageConverter) ToWhatsApp(
 	if evt.Type == event.EventSticker {
 		content.MsgType = event.MessageType(event.EventSticker.Type)
 	}
+	var forwarded bool
+	if fwdContent := content.MSC4553Forwarded.GetContent(); fwdContent != nil {
+		content = fwdContent
+		forwarded = true
+	}
 
 	message := &waE2E.Message{}
-	contextInfo := mc.generateContextInfo(ctx, replyTo, content.RelatesTo, portal, content.BeeperDisappearingTimer, mc.allowRoomMention(ctx, portal, origSender, content.Mentions))
+	contextInfo := mc.generateContextInfo(
+		ctx,
+		replyTo,
+		content.RelatesTo,
+		portal,
+		content.BeeperDisappearingTimer,
+		mc.allowRoomMention(ctx, portal, origSender, content.Mentions),
+		forwarded,
+	)
 
 	switch content.MsgType {
 	case event.MsgText, event.MsgNotice, event.MsgEmote:
