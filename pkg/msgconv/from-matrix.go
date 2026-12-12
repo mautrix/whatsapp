@@ -167,24 +167,23 @@ func (mc *MessageConverter) ToWhatsApp(
 ) (*waE2E.Message, *whatsmeow.SendRequestExtra, error) {
 	ctx = context.WithValue(ctx, contextKeyClient, client)
 	ctx = context.WithValue(ctx, contextKeyPortal, portal)
-	if evt.Type == event.EventSticker {
-		content.MsgType = event.MessageType(event.EventSticker.Type)
-	}
-	var forwarded bool
+	topLevelContent := content
 	if fwdContent := content.MSC4553Forwarded.GetContent(); fwdContent != nil {
 		content = fwdContent
-		forwarded = true
+	}
+	if evt.Type == event.EventSticker {
+		content.MsgType = event.MessageType(event.EventSticker.Type)
 	}
 
 	message := &waE2E.Message{}
 	contextInfo := mc.generateContextInfo(
 		ctx,
 		replyTo,
-		content.RelatesTo,
+		topLevelContent.RelatesTo,
 		portal,
-		content.BeeperDisappearingTimer,
-		mc.allowRoomMention(ctx, portal, origSender, content.Mentions),
-		forwarded,
+		topLevelContent.BeeperDisappearingTimer,
+		mc.allowRoomMention(ctx, portal, origSender, topLevelContent.Mentions),
+		topLevelContent.MSC4553Forwarded != nil,
 	)
 
 	switch content.MsgType {

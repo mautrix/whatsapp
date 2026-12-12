@@ -325,8 +325,8 @@ func (mc *MessageConverter) ToMatrix(
 		}
 		// TODO set reply to room
 	}
-	if contextInfo.GetIsForwarded() {
-		part.Content = (&event.MSC4553Forwarded{Content: part.Content}).WrapInContent()
+	if contextInfo.GetIsForwarded() && part.Content.MSC4553Forwarded == nil {
+		part.Content = part.ToForward().WrapInContent()
 	}
 	commentTarget := waMsg.GetEncCommentMessage().GetTargetMessageKey()
 	if commentTarget == nil {
