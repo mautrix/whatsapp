@@ -63,12 +63,8 @@ var (
 		StatusCode:     http.StatusBadRequest,
 		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
-	ErrLoginTimeout      = bridgev2.ErrLoginTimedOut.WithMessage("Entering code or scanning QR timed out. Please try again.")
-	ErrLoginDisconnected = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.LOGIN_DISCONNECTED",
-		Err:        "Connection to WhatsApp was interrupted while waiting for login. Please try again.",
-		StatusCode: http.StatusInternalServerError,
-	}
+	ErrLoginTimeout         = bridgev2.ErrLoginTimedOut.WithMessage("Entering code or scanning QR timed out. Please try again.")
+	ErrLoginDisconnected    = bridgev2.ErrLoginDisconnected.WithMessage("Connection to WhatsApp was interrupted while waiting for login. Please try again.")
 	ErrUnexpectedDisconnect = bridgev2.RespError{
 		ErrCode:    "FI.MAU.WHATSAPP.LOGIN_UNEXPECTED_EVENT",
 		Err:        "Unexpected event while waiting for login",

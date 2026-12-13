@@ -324,6 +324,19 @@ func (mc *MessageConverter) convertEventMessage(ctx context.Context, msg *waE2E.
 	}, msg.GetContextInfo()
 }
 
+func (mc *MessageConverter) convertEventInviteMessage(ctx context.Context, msg *waE2E.EventInviteMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
+	return mc.convertEventMessage(ctx, &waE2E.EventMessage{
+		ContextInfo: msg.GetContextInfo(),
+		IsCanceled:  proto.Bool(msg.GetIsCanceled() || msg.GetStatus() == waE2E.EventInviteMessage_CANCELED),
+		Name:        msg.EventTitle,
+		Description: msg.Caption,
+		Location:    &waE2E.LocationMessage{Name: msg.LocationName},
+		JoinLink:    msg.CallLink,
+		StartTime:   msg.StartTime,
+		EndTime:     msg.EndTime,
+	})
+}
+
 func (mc *MessageConverter) convertPinInChatMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.PinInChatMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	body := "Pinned a message"
 	if msg.GetType() == waE2E.PinInChatMessage_UNPIN_FOR_ALL {
@@ -343,6 +356,25 @@ func (mc *MessageConverter) convertPinInChatMessage(ctx context.Context, info *t
 		Content: &event.MessageEventContent{
 			MsgType: event.MsgNotice,
 			Body:    body,
+		},
+	}, contextInfo
+}
+
+func (mc *MessageConverter) convertStatusMentionMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.FutureProofMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
+	var contextInfo *waE2E.ContextInfo
+	if statusID := msg.GetMessage().GetProtocolMessage().GetKey().GetID(); statusID != "" {
+		contextInfo = &waE2E.ContextInfo{
+			StanzaID:    proto.String(statusID),
+			Participant: proto.String(info.Sender.ToNonAD().String()),
+			RemoteJID:   proto.String(types.StatusBroadcastJID.String()),
+		}
+	}
+
+	return &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType: event.MsgNotice,
+			Body:    "Mentioned this chat in a status",
 		},
 	}, contextInfo
 }

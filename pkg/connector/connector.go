@@ -94,6 +94,7 @@ func (wa *WhatsAppConnector) GetName() bridgev2.BridgeName {
 }
 
 func (wa *WhatsAppConnector) Init(bridge *bridgev2.Bridge) {
+	initCapsOnce.Do(initCaps)
 	wa.Bridge = bridge
 	wa.MsgConv = msgconv.New(bridge)
 	wa.MsgConv.AnimatedStickerConfig = wa.Config.AnimatedSticker

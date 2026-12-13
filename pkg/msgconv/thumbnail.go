@@ -23,10 +23,13 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
+	"io"
+	"os"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/ffmpeg"
 	"golang.org/x/image/draw"
+	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
@@ -34,8 +37,8 @@ import (
 const thumbnailMaxSize = 72
 const thumbnailMinSize = 24
 
-func createThumbnailAndGetSize(source []byte, pngThumbnail bool) ([]byte, int, int, error) {
-	src, _, err := image.Decode(bytes.NewReader(source))
+func createThumbnailAndGetSize(source io.Reader, pngThumbnail bool) ([]byte, int, int, error) {
+	src, err := decodeImage(source)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("failed to decode thumbnail: %w", err)
 	}
@@ -79,26 +82,44 @@ func createThumbnailAndGetSize(source []byte, pngThumbnail bool) ([]byte, int, i
 	return buf.Bytes(), width, height, nil
 }
 
-func createThumbnail(source []byte, png bool) ([]byte, error) {
+func createThumbnail(source io.Reader, png bool) ([]byte, error) {
 	data, _, _, err := createThumbnailAndGetSize(source, png)
 	return data, err
 }
 
-func createVideoThumbnail(ctx context.Context, data []byte, mime string) ([]byte, error) {
-	frame, err := ffmpeg.ConvertBytes(ctx, data, ".jpg", []string{}, []string{"-frames:v", "1", "-vf", "scale='if(gt(iw,ih),min(960,iw),-2)':'if(gt(iw,ih),-2,min(960,ih))'", "-update", "1", "-f", "image2"}, mime)
+func createVideoThumbnail(ctx context.Context, source *os.File, mime string) ([]byte, error) {
+	demuxer := ffmpeg.DemuxerFromMime(mime)
+	if demuxer == "" {
+		return nil, fmt.Errorf("%w %s for thumbnail", bridgev2.ErrUnsupportedMediaType, mime)
+	}
+	framePath, err := ffmpeg.ConvertPath(ctx, source.Name(), ".jpg", []string{"-f", demuxer}, []string{"-frames:v", "1", "-vf", "scale='if(gt(iw,ih),min(960,iw),-2)':'if(gt(iw,ih),-2,min(960,ih))'", "-update", "1", "-f", "image2"}, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract first frame: %w", err)
 	}
-	return createThumbnail(frame, false)
+	var frameFile *os.File
+	defer func() {
+		if frameFile != nil {
+			_ = frameFile.Close()
+		}
+		_ = os.Remove(framePath)
+	}()
+	frameFile, err = os.Open(framePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open first frame: %w", err)
+	}
+	return createThumbnail(frameFile, false)
 }
 
-func (mc *MessageConverter) downloadThumbnail(ctx context.Context, original []byte, thumbnailURL id.ContentURIString, thumbnailFile *event.EncryptedFileInfo, png bool) ([]byte, error) {
-	if len(thumbnailURL) == 0 && thumbnailFile == nil {
-		// just fall back to making thumbnail of original
-	} else if thumbnail, err := mc.Bridge.Bot.DownloadMedia(ctx, thumbnailURL, thumbnailFile); err != nil {
-		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to download thumbnail in event, falling back to generating thumbnail from source")
-	} else {
-		return createThumbnail(thumbnail, png)
+func (mc *MessageConverter) downloadThumbnail(ctx context.Context, original *os.File, thumbnailURL id.ContentURIString, thumbnailFile *event.EncryptedFileInfo, png bool) (thumbnail []byte, err error) {
+	if len(thumbnailURL) > 0 || thumbnailFile != nil {
+		downloadErr := mc.Bridge.Bot.DownloadMediaToFile(ctx, thumbnailURL, thumbnailFile, false, func(file *os.File) error {
+			thumbnail, err = createThumbnail(file, png)
+			return nil
+		})
+		if downloadErr == nil {
+			return
+		}
+		zerolog.Ctx(ctx).Warn().Err(downloadErr).Msg("Failed to download thumbnail in event, falling back to generating thumbnail from source")
 	}
 	return createThumbnail(original, png)
 }
