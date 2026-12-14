@@ -220,7 +220,7 @@ func (sm *StickerMetadata) ToMatrix(content *event.MessageEventContent) {
 	if sm == nil {
 		return
 	}
-	if sm.StickerPackID != "" && content.Info.BridgedSticker == nil {
+	if sm.IsFirstPartySticker == 1 && sm.StickerPackID != "" && content.Info.BridgedSticker == nil {
 		content.Info.BridgedSticker = &event.BridgedSticker{
 			Network: StickerSourceID,
 			PackURL: StickerPackURLPrefix + sm.StickerPackID,
