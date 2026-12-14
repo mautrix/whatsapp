@@ -20,6 +20,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/exmaps"
+	"go.mau.fi/util/exslices"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/util/shape"
 	"go.mau.fi/whatsmeow"
@@ -1151,10 +1152,7 @@ func (wa *WhatsAppClient) convertHistorySyncPollVotes(ctx context.Context, info 
 				senderAlt = lid
 			}
 		}
-		answers := make([]string, len(update.GetVote().GetSelectedOptions()))
-		for i, opt := range update.GetVote().GetSelectedOptions() {
-			answers[i] = hex.EncodeToString(opt)
-		}
+		answers := exslices.CastFunc(update.GetVote().GetSelectedOptions(), hex.EncodeToString)
 		var ts time.Time
 		if update.GetSenderTimestampMS() > 0 {
 			ts = time.UnixMilli(update.GetSenderTimestampMS())
