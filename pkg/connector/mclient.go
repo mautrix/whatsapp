@@ -33,9 +33,49 @@ type NewMCFunc = func(json.RawMessage, mWAClient) mClient
 
 var NewMC NewMCFunc
 
+type mCloser interface {
+	Close()
+}
+
+func closeMCClient(mc mClient) {
+	if closer, ok := mc.(mCloser); ok {
+		closer.Close()
+	}
+}
+
+func (wa *WhatsAppClient) getMC() mClient {
+	if mc := wa.mc.Load(); mc != nil && *mc != nil {
+		return *mc
+	}
+	return noopMCInstance
+}
+
 func (wa *WhatsAppClient) initMC() {
-	if NewMC != nil {
-		wa.MC = NewMC(wa.UserLogin.Metadata.(*waid.UserLoginMetadata).MData, wa)
+	if NewMC == nil {
+		return
+	}
+	wa.mcLock.Lock()
+	if wa.Main.Bridge.IsStopping() {
+		wa.mcLock.Unlock()
+		return
+	}
+	next := NewMC(wa.UserLogin.Metadata.(*waid.UserLoginMetadata).MData, wa)
+	if next == nil {
+		next = noopMCInstance
+	}
+	prev := wa.mc.Swap(&next)
+	wa.mcLock.Unlock()
+	if prev != nil {
+		closeMCClient(*prev)
+	}
+}
+
+func (wa *WhatsAppClient) closeMC() {
+	wa.mcLock.Lock()
+	prev := wa.mc.Swap(&noopMCInstance)
+	wa.mcLock.Unlock()
+	if prev != nil {
+		closeMCClient(*prev)
 	}
 }
 
@@ -60,7 +100,11 @@ var _ mWAClient = (*WhatsAppClient)(nil)
 
 // Deprecated: ignore DangerousInternal error
 func (wa *WhatsAppClient) MSend(bytes []byte) {
-	_, err := wa.Client.DangerousInternals().SendIQAsync(wa.Main.Bridge.BackgroundCtx, whatsmeow.DangerousInfoQuery{
+	cli := wa.Client
+	if cli == nil || !cli.IsConnected() {
+		return
+	}
+	_, err := cli.DangerousInternals().SendIQAsync(wa.Main.Bridge.BackgroundCtx, whatsmeow.DangerousInfoQuery{
 		Namespace: "w:stats",
 		Type:      "set",
 		To:        types.ServerJID,
@@ -84,5 +128,5 @@ func (wa *WhatsAppClient) MSave(s json.RawMessage) {
 }
 
 func (wa *WhatsAppClient) mcTrack(evt any, start time.Time, err *error) {
-	wa.MC.OnMatrixEvent(evt, time.Since(start), ptr.Val(err))
+	wa.getMC().OnMatrixEvent(evt, time.Since(start), ptr.Val(err))
 }

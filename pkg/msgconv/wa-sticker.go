@@ -35,8 +35,8 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/tidwall/gjson"
 	"go.mau.fi/util/exstrings"
+	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/lottie"
-	"go.mau.fi/util/random"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix"
@@ -162,13 +162,14 @@ func (mc *MessageConverter) DownloadImagePack(ctx context.Context, userLoginID n
 			},
 			TypeDescription: "sticker",
 		}
-		dbKey := database.Key(fmt.Sprintf("stickercache:%x", part.Info.BridgedSticker.ID))
+		dbKey := database.Key(fmt.Sprintf("stickercache:v2:%x", part.Info.BridgedSticker.ID))
 		fixStickerDimensions(part.Info)
 		var packed *event.ImagePackImage
 		if mc.DirectMedia {
 			dbKey = ""
 			if part.Info.MimeType == "application/was" {
 				part.Info.MimeType = "video/lottie+json"
+				part.Info.Size = 0
 			}
 			part.URL, err = mc.Bridge.Matrix.GenerateContentURI(ctx, waid.MakeStickerPackMediaID(pack.StickerPackID, sticker.FileHash, userLoginID))
 			if err != nil {
@@ -219,7 +220,7 @@ func (sm *StickerMetadata) ToMatrix(content *event.MessageEventContent) {
 	if sm == nil {
 		return
 	}
-	if sm.StickerPackID != "" && content.Info.BridgedSticker == nil {
+	if sm.IsFirstPartySticker == 1 && sm.StickerPackID != "" && content.Info.BridgedSticker == nil {
 		content.Info.BridgedSticker = &event.BridgedSticker{
 			Network: StickerSourceID,
 			PackURL: StickerPackURLPrefix + sm.StickerPackID,
@@ -238,22 +239,43 @@ func (sm *StickerMetadata) ToMatrix(content *event.MessageEventContent) {
 const StickerSourceID = "whatsapp"
 const StickerPackURLPrefix = "https://wa.me/stickerpack/"
 
-func PackAnimatedSticker(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	zipWriter := zip.NewWriter(&buf)
+func PackAnimatedSticker(file *os.File) error {
+	stat, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	} else if stat.Size() > uploadFileThreshold {
+		return fmt.Errorf("file is too large (%.2f MiB)", float64(stat.Size())/1024/1024)
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek file: %w", err)
+	}
+	err = file.Truncate(0)
+	if err != nil {
+		return fmt.Errorf("failed to truncate file: %w", err)
+	}
+	zipWriter := zip.NewWriter(file)
 	f, err := zipWriter.Create("animation/animation.json")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create zip entry: %w", err)
+		return fmt.Errorf("failed to create zip entry: %w", err)
 	}
 	_, err = f.Write(data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to write zip entry: %w", err)
+		return fmt.Errorf("failed to write zip entry: %w", err)
 	}
 	err = zipWriter.Close()
 	if err != nil {
-		return nil, fmt.Errorf("failed to close zip writer: %w", err)
+		return fmt.Errorf("failed to close zip writer: %w", err)
 	}
-	return buf.Bytes(), nil
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek file: %w", err)
+	}
+	return nil
 }
 
 func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
@@ -318,6 +340,9 @@ func (mc *MessageConverter) convertAnimatedSticker(ctx context.Context, fileInfo
 	}
 	input := bytes.NewReader(data)
 	fileInfo.Info.MimeType = "image/" + c.Target
+	if c.Target == "webm" {
+		fileInfo.Info.MimeType = "video/webm"
+	}
 	fileInfo.FileName = "sticker." + c.Target
 	switch c.Target {
 	case "png":
@@ -329,10 +354,12 @@ func (mc *MessageConverter) convertAnimatedSticker(ctx context.Context, fileInfo
 		err = lottie.Convert(ctx, input, "", &output, c.Target, c.Args.Width, c.Args.Height, strconv.Itoa(c.Args.FPS))
 		return output.Bytes(), nil, nil, err
 	case "webm", "webp":
-		tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("mautrix-whatsapp-lottieconverter-%s.%s", random.String(10), c.Target))
-		defer func() {
-			_ = os.Remove(tmpFile)
-		}()
+		tmpDir, cleanupTemp, err := ffmpeg.CreateTempDirFunc(ctx, "whatsapp-lottieconvert")
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to create temp dir: %w", err)
+		}
+		defer cleanupTemp()
+		tmpFile := filepath.Join(tmpDir, "sticker."+c.Target)
 		thumbnailData, err := lottie.FFmpegConvert(ctx, input, tmpFile, c.Args.Width, c.Args.Height, c.Args.FPS)
 		if err != nil {
 			return nil, nil, nil, err

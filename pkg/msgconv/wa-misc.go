@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"html"
 	"html/template"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -322,6 +324,19 @@ func (mc *MessageConverter) convertEventMessage(ctx context.Context, msg *waE2E.
 	}, msg.GetContextInfo()
 }
 
+func (mc *MessageConverter) convertEventInviteMessage(ctx context.Context, msg *waE2E.EventInviteMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
+	return mc.convertEventMessage(ctx, &waE2E.EventMessage{
+		ContextInfo: msg.GetContextInfo(),
+		IsCanceled:  proto.Bool(msg.GetIsCanceled() || msg.GetStatus() == waE2E.EventInviteMessage_CANCELED),
+		Name:        msg.EventTitle,
+		Description: msg.Caption,
+		Location:    &waE2E.LocationMessage{Name: msg.LocationName},
+		JoinLink:    msg.CallLink,
+		StartTime:   msg.StartTime,
+		EndTime:     msg.EndTime,
+	})
+}
+
 func (mc *MessageConverter) convertPinInChatMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.PinInChatMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	body := "Pinned a message"
 	if msg.GetType() == waE2E.PinInChatMessage_UNPIN_FOR_ALL {
@@ -341,6 +356,25 @@ func (mc *MessageConverter) convertPinInChatMessage(ctx context.Context, info *t
 		Content: &event.MessageEventContent{
 			MsgType: event.MsgNotice,
 			Body:    body,
+		},
+	}, contextInfo
+}
+
+func (mc *MessageConverter) convertStatusMentionMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.FutureProofMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
+	var contextInfo *waE2E.ContextInfo
+	if statusID := msg.GetMessage().GetProtocolMessage().GetKey().GetID(); statusID != "" {
+		contextInfo = &waE2E.ContextInfo{
+			StanzaID:    proto.String(statusID),
+			Participant: proto.String(info.Sender.ToNonAD().String()),
+			RemoteJID:   proto.String(types.StatusBroadcastJID.String()),
+		}
+	}
+
+	return &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType: event.MsgNotice,
+			Body:    "Mentioned this chat in a status",
 		},
 	}, contextInfo
 }
@@ -383,4 +417,71 @@ func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, msg 
 		Content: &content,
 		Extra:   unknownPart.Extra,
 	}, msg.GetContextInfo()
+}
+
+func formatMoney(value float64, decimals int, currency string) string {
+	formatted := strconv.FormatFloat(value, 'f', decimals, 64)
+	if whole, frac, ok := strings.Cut(formatted, "."); ok {
+		frac = strings.TrimRight(frac, "0")
+		if frac == "" {
+			formatted = whole
+		} else {
+			if len(frac) == 1 {
+				frac += "0"
+			}
+			formatted = whole + "." + frac
+		}
+	}
+	return fmt.Sprintf("%s %s", formatted, currency)
+}
+
+func formatPaymentAmount(money *waE2E.Money, amount1000 uint64, currency string) string {
+	if money.GetCurrencyCode() != "" {
+		offset := money.GetOffset()
+		decimals := int(offset)
+		divisor := math.Pow10(decimals)
+		if offset > 4 {
+			divisor = float64(offset)
+			decimals = int(math.Ceil(math.Log10(divisor)))
+		}
+		return formatMoney(float64(money.GetValue())/divisor, decimals, money.GetCurrencyCode())
+	} else if currency != "" {
+		return formatMoney(float64(amount1000)/1000, 3, currency)
+	}
+	return ""
+}
+
+func (mc *MessageConverter) convertPaymentMessage(ctx context.Context, msg *waE2E.Message) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
+	var body string
+	var note *waE2E.Message
+	switch {
+	case msg.SendPaymentMessage != nil:
+		body = "Sent a payment"
+		note = msg.SendPaymentMessage.GetNoteMessage()
+	case msg.RequestPaymentMessage != nil:
+		req := msg.RequestPaymentMessage
+		body = "Requested a payment"
+		if amount := formatPaymentAmount(req.GetAmount(), req.GetAmount1000(), req.GetCurrencyCodeIso4217()); amount != "" {
+			body = fmt.Sprintf("Requested a payment of %s", amount)
+		}
+		note = req.GetNoteMessage()
+	case msg.DeclinePaymentRequestMessage != nil:
+		body = "Declined a payment request"
+	case msg.CancelPaymentRequestMessage != nil:
+		body = "Cancelled a payment request"
+	case msg.PaymentInviteMessage != nil:
+		body = "Invited you to set up WhatsApp payments"
+	}
+	body += ". Open WhatsApp to see the details."
+	noteText := note.GetConversation()
+	if noteText == "" {
+		noteText = note.GetExtendedTextMessage().GetText()
+	}
+	if noteText != "" {
+		body = fmt.Sprintf("%s\n\n%s", body, noteText)
+	}
+	part, _ := mc.convertUnknownMessage(ctx, msg)
+	part.Content.MsgType = event.MsgText
+	part.Content.Body = body
+	return part, nil
 }

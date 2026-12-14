@@ -5,11 +5,7 @@ os_name: Mautrix-WhatsApp bridge
 # List of valid browser names: https://github.com/tulir/whatsmeow/blob/efc632c008604016ddde63bfcfca8de4e5304da9/binary/proto/def.proto#L43-L64
 browser_name: unknown
 
-# Proxy to use for all WhatsApp connections.
-proxy: null
-# Alternative to proxy: an HTTP endpoint that returns the proxy URL to use for WhatsApp connections.
-get_proxy_url: null
-# Whether the proxy options should only apply to the login websocket and not to authenticated connections.
+# Whether the top-level proxy should only apply to the login websocket and not to authenticated connections.
 proxy_only_login: false
 
 # Displayname template for WhatsApp users.
@@ -75,6 +71,11 @@ max_member_sync: -1
 # Lazily load avatars using direct media?
 # Global direct media must be enabled for this.
 lazy_avatars: false
+# If an app state collection (mutes, pins, archives, etc) is corrupted (LTHash/MAC mismatch or snapshot
+# download failing with 403/404/410) and the phone doesn't answer the recovery request, should the bridge
+# ask the phone to reset the collection? This is very destructive: if the phone accepts the request,
+# it will log out all linked devices, including the bridge.
+reset_unrecoverable_app_state: false
 
 # Settings for converting animated stickers.
 animated_sticker:

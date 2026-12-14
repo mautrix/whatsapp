@@ -36,6 +36,9 @@ import (
 )
 
 func (wa *WhatsAppClient) FindAltTargetMessage(ctx context.Context, targetMsg networkid.MessageID, evt bridgev2.RemoteEventWithTargetMessage) (alts []networkid.MessageID, err error) {
+	if targetMsg == "" {
+		return nil, nil
+	}
 	parsed, err := waid.ParseMessageID(targetMsg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse target message ID: %w", err)
@@ -69,6 +72,26 @@ func (wa *WhatsAppClient) FindAltTargetMessage(ctx context.Context, targetMsg ne
 		alts = append(alts, altChatID.String())
 	}
 	return
+}
+
+func (wa *WhatsAppClient) FindAltPortalKeys(ctx context.Context, portalKey networkid.PortalKey) ([]networkid.PortalKey, error) {
+	parsed, err := waid.ParsePortalID(portalKey.ID)
+	if err != nil {
+		return nil, err
+	}
+	var altChat types.JID
+	if parsed.Server == types.HiddenUserServer {
+		altChat, err = wa.GetStore().LIDs.GetPNForLID(ctx, parsed)
+		if err != nil {
+			return nil, err
+		}
+	} else if parsed == types.NewMetaAIJID {
+		altChat = types.MetaAIJID
+	}
+	if altChat.IsEmpty() {
+		return nil, nil
+	}
+	return []networkid.PortalKey{{ID: waid.MakePortalID(altChat), Receiver: portalKey.Receiver}}, nil
 }
 
 func (wa *WhatsAppClient) checkAllPhonesInMessage(ctx context.Context, info *types.MessageSource) (ok bool) {
@@ -193,7 +216,7 @@ func (wa *WhatsAppConnector) migrateToLIDDMs(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("failed to get LID for PN portal %s: %w", key.ID, err)
 		} else if lid.IsEmpty() {
-			log.Warn().Stringer("pn", pnJID).Msg("No LID for PN portal")
+			log.Debug().Stringer("pn", pnJID).Msg("No LID for PN portal")
 			wa.unmigratedDMs.Add(key)
 			missingLID++
 			continue
