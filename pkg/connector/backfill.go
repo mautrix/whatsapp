@@ -878,7 +878,10 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		requestChat = parsed.Chat
 	}
 	msgID := wa.Client.GenerateMessageID()
-	if !wa.startOnDemandHistorySyncRequest(ctx, portalJID, msgID) {
+	started, err := wa.startOnDemandHistorySyncRequest(ctx, portalJID, msgID)
+	if err != nil {
+		return nil, err
+	} else if !started {
 		return &bridgev2.FetchMessagesResponse{
 			HasMore: true,
 			Pending: true,
@@ -962,7 +965,7 @@ const (
 	onDemandHistorySyncCooldown        = 2 * time.Hour
 )
 
-func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, portalJID types.JID, msgID types.MessageID) bool {
+func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, portalJID types.JID, msgID types.MessageID) (bool, error) {
 	wa.onDemandHistorySyncLock.Lock()
 	defer wa.onDemandHistorySyncLock.Unlock()
 	if time.Now().Before(wa.onDemandHistorySyncDisabledUntil) {
@@ -970,17 +973,17 @@ func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, p
 			Stringer("portal_jid", portalJID).
 			Time("disabled_until", wa.onDemandHistorySyncDisabledUntil).
 			Msg("Not sending history sync request, too many previous requests went unanswered")
-		return false
+		return false, fmt.Errorf("on-demand history sync requests paused until %s", wa.onDemandHistorySyncDisabledUntil.UTC().Format(time.RFC3339))
 	} else if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; inFlight && time.Since(req.SentAt) < onDemandHistorySyncRequestTimeout {
 		zerolog.Ctx(ctx).Debug().
 			Str("in_flight_request_msg_id", req.ID).
 			Stringer("portal_jid", portalJID).
 			Time("sent_at", req.SentAt).
 			Msg("Not sending history sync request, previous request is still in flight")
-		return false
+		return false, nil
 	}
 	wa.onDemandHistorySyncRequests[portalJID] = onDemandHistorySyncRequest{ID: msgID, SentAt: time.Now()}
-	return true
+	return true, nil
 }
 
 func (wa *WhatsAppClient) checkOnDemandHistorySyncResponse(portalJID types.JID, msgID types.MessageID) {
