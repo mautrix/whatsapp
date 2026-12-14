@@ -28,6 +28,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
@@ -973,7 +974,7 @@ func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, p
 			Stringer("portal_jid", portalJID).
 			Time("disabled_until", wa.onDemandHistorySyncDisabledUntil).
 			Msg("Not sending history sync request, too many previous requests went unanswered")
-		return false, fmt.Errorf("on-demand history sync requests paused until %s", wa.onDemandHistorySyncDisabledUntil.UTC().Format(time.RFC3339))
+		return false, bridgev2.RespError(mautrix.MNotFound.WithMessage("On-demand history syncs paused until %s", wa.onDemandHistorySyncDisabledUntil.UTC().Format(time.RFC3339)))
 	} else if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; inFlight && time.Since(req.SentAt) < onDemandHistorySyncRequestTimeout {
 		zerolog.Ctx(ctx).Debug().
 			Str("in_flight_request_msg_id", req.ID).
