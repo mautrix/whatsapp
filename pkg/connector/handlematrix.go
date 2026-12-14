@@ -273,7 +273,7 @@ func (wa *WhatsAppClient) HandleMatrixEdit(ctx context.Context, edit *bridgev2.M
 		return fmt.Errorf("failed to parse portal ID: %w", err)
 	}
 
-	waMsg, _, err := wa.Main.MsgConv.ToWhatsApp(ctx, wa.Client, edit.Event, edit.Content, nil, nil, edit.Portal, edit.OrigSender)
+	waMsg, err := wa.Main.MsgConv.EditToWhatsApp(ctx, wa.Client, edit.Event, edit.Content, edit.Portal, edit.OrigSender)
 	if err != nil {
 		return wrapConversionError(fmt.Errorf("failed to convert message: %w", err))
 	}
@@ -343,6 +343,9 @@ func (wa *WhatsAppClient) HandleMatrixReadReceipt(ctx context.Context, receipt *
 		Msg("Handling read receipt")
 	messagesToRead := make(map[types.JID][]string)
 	for _, msg := range messages {
+		if msg.PartID != "" {
+			continue
+		}
 		parsed, err := waid.ParseMessageID(msg.ID)
 		if err != nil {
 			continue

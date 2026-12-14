@@ -38,7 +38,7 @@ func (wa *WhatsAppClient) getChatInfo(ctx context.Context, portalJID types.JID, 
 	case types.DefaultUserServer, types.HiddenUserServer, types.BotServer:
 		wrapped = wa.wrapDMInfo(ctx, portalJID)
 		if portalJID == types.MuseJID {
-			go wa.requestMuseProfile(ctx)
+			go wa.requestMuseProfile(context.WithoutCancel(ctx))
 		}
 	case types.BroadcastServer:
 		if portalJID == types.StatusBroadcastJID {
