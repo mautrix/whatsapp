@@ -1075,7 +1075,10 @@ func (wa *WhatsAppClient) handleMessageHistoryBundle(ctx context.Context, info t
 	}
 	reader, err := zlib.NewReader(bytes.NewReader(data))
 	if err == nil {
-		data, err = io.ReadAll(reader)
+		data, err = io.ReadAll(io.LimitReader(reader, 64*1024*1024+1))
+	}
+	if err == nil && len(data) > 64*1024*1024 {
+		err = fmt.Errorf("message history bundle is too large: %d bytes", len(data))
 	}
 	if err != nil {
 		log.Err(err).Msg("Failed to decompress message history bundle")
