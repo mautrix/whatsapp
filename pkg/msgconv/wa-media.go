@@ -96,7 +96,7 @@ func (mc *MessageConverter) convertMediaMessage(
 		portal := getPortal(ctx)
 		idOverride := getEditTargetID(ctx)
 		preparedMedia.URL, preparedMedia.File, err = portal.Bridge.GenerateContentURI(
-			ctx, portal.MXID, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg)),
+			ctx, portal.MXID, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg), getPartID(ctx)),
 		)
 		if err != nil {
 			panic(fmt.Errorf("failed to generate content URI: %w", err))

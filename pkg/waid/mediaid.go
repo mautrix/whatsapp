@@ -37,7 +37,7 @@ const (
 	mediaIDTypeStickerPackItem = 252
 )
 
-func MakeMediaID(messageInfo *types.MessageInfo, idOverride types.MessageID, receiver networkid.UserLoginID, version []byte) networkid.MediaID {
+func MakeMediaID(messageInfo *types.MessageInfo, idOverride types.MessageID, receiver networkid.UserLoginID, version []byte, partID networkid.PartID) networkid.MediaID {
 	compactChat := compactJID(messageInfo.Chat.ToNonAD())
 	compactSender := compactJID(pickMessageIDSender(messageInfo.Chat, messageInfo.Sender, messageInfo.SenderAlt).ToNonAD())
 	receiverID := compactJID(ParseUserLoginID(receiver, 0))
@@ -47,7 +47,7 @@ func MakeMediaID(messageInfo *types.MessageInfo, idOverride types.MessageID, rec
 	} else {
 		compactID = compactMsgID(messageInfo.ID)
 	}
-	mediaID := make([]byte, 0, 6+len(compactChat)+len(compactSender)+len(receiverID)+len(compactID)+len(version))
+	mediaID := make([]byte, 0, 7+len(compactChat)+len(compactSender)+len(receiverID)+len(compactID)+len(version)+len(partID))
 	mediaID = append(mediaID, mediaIDTypeMessage)
 	mediaID = append(mediaID, byte(len(compactChat)))
 	mediaID = append(mediaID, compactChat...)
@@ -59,6 +59,10 @@ func MakeMediaID(messageInfo *types.MessageInfo, idOverride types.MessageID, rec
 	mediaID = append(mediaID, compactID...)
 	mediaID = append(mediaID, byte(len(version)))
 	mediaID = append(mediaID, version...)
+	if partID != "" {
+		mediaID = append(mediaID, byte(len(partID)))
+		mediaID = append(mediaID, partID...)
+	}
 	return mediaID
 }
 
@@ -119,6 +123,7 @@ type ParsedMediaID struct {
 	Avatar    *AvatarMediaInfo
 	Sticker   *StickerPackMediaInfo
 	UserLogin networkid.UserLoginID
+	PartID    networkid.PartID
 }
 
 func ParseMediaID(mediaID networkid.MediaID) (*ParsedMediaID, error) {
@@ -156,6 +161,13 @@ func ParseMediaID(mediaID networkid.MediaID) (*ParsedMediaID, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse version: %w", err)
 			}
+		}
+		if len(mediaID) > 0 {
+			partID, err := readCompact(&mediaID, parseString)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse part ID: %w", err)
+			}
+			parsed.PartID = networkid.PartID(partID)
 		}
 		parsed.UserLogin = MakeUserLoginID(receiverID)
 	case mediaIDTypeAvatar, mediaIDTypeCommunityAvatar:
