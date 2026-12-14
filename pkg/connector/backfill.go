@@ -1127,7 +1127,13 @@ func (wa *WhatsAppClient) convertHistorySyncPollVotes(ctx context.Context, info 
 		}
 		var sender, senderAlt types.JID
 		if key.GetFromMe() {
-			sender = wa.GetLID()
+			// Same sender as whatsmeow's ParseWebMessage, so the ID matches the vote if it was bridged live.
+			if info.Chat.Server == types.HiddenUserServer {
+				sender = wa.GetLID()
+			} else {
+				sender = wa.JID.ToNonAD()
+				senderAlt = wa.GetLID()
+			}
 		} else if key.GetParticipant() != "" {
 			sender, _ = types.ParseJID(key.GetParticipant())
 		} else if info.Chat.Server == types.DefaultUserServer || info.Chat.Server == types.HiddenUserServer || info.Chat.Server == types.BotServer {
@@ -1137,7 +1143,7 @@ func (wa *WhatsAppClient) convertHistorySyncPollVotes(ctx context.Context, info 
 			continue
 		}
 		sender = sender.ToNonAD()
-		if sender.Server == types.DefaultUserServer {
+		if sender.Server == types.DefaultUserServer && senderAlt.IsEmpty() {
 			lid, err := wa.GetStore().LIDs.GetLIDForPN(ctx, sender)
 			if err != nil {
 				zerolog.Ctx(ctx).Err(err).Stringer("pn", sender).Msg("Failed to get LID for poll voter in history sync")
