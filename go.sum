@@ -104,3 +104,5 @@ maunium.net/go/mautrix v0.33.1-0.20261208162210-dff47b19ac42 h1:2ePpUBGMy3M18V3k
 maunium.net/go/mautrix v0.33.1-0.20261208162210-dff47b19ac42/go.mod h1:YIiQIvg31OejDhSZiIn2ec0k5CeM+CWRF1dbpb1ER5A=
 maunium.net/go/mautrix v0.33.1-0.20261214151347-a555da3e2720 h1:lzsQowGuEHd1jsEnKlWffrz4b7o84cN72pZ/Uo3+ACU=
 maunium.net/go/mautrix v0.33.1-0.20261214151347-a555da3e2720/go.mod h1:YIiQIvg31OejDhSZiIn2ec0k5CeM+CWRF1dbpb1ER5A=
+maunium.net/go/mautrix v0.33.1-0.20261214151743-726dad70cfc0 h1:k3oAiAjuugUPKUizNws8L91g+ZCSZEgrafoln1ANFT4=
+maunium.net/go/mautrix v0.33.1-0.20261214151743-726dad70cfc0/go.mod h1:YIiQIvg31OejDhSZiIn2ec0k5CeM+CWRF1dbpb1ER5A=
