@@ -17,7 +17,6 @@
 package connector
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
