@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"compress/zlib"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/exmaps"
+	"go.mau.fi/util/exslices"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/util/shape"
 	"go.mau.fi/whatsmeow"
@@ -841,7 +843,7 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 		}
 		isViewOnce := evt.IsViewOnce || evt.IsViewOnceV2 || evt.IsViewOnceV2Extension
 		converted, mediaReq := wa.convertHistorySyncMessage(
-			ctx, cli, portal, &evt.Info, evt.Message, evt.RawMessage, isViewOnce, msg.Reactions,
+			ctx, cli, portal, &evt.Info, evt.Message, evt.RawMessage, isViewOnce, msg.Reactions, msg.PollUpdates,
 		)
 		// This is a hack to remove duplicates where the same message is inserted with both the LID and phone number sender
 		// TODO prevent those being inserted in the first place instead of hacking around it here
@@ -1228,7 +1230,7 @@ func (wa *WhatsAppClient) handleMessageHistoryBundle(ctx context.Context, info t
 }
 
 func (wa *WhatsAppClient) convertHistorySyncMessage(
-	ctx context.Context, cli *whatsmeow.Client, portal *bridgev2.Portal, info *types.MessageInfo, msg, rawMsg *waE2E.Message, isViewOnce bool, reactions []*waWeb.Reaction,
+	ctx context.Context, cli *whatsmeow.Client, portal *bridgev2.Portal, info *types.MessageInfo, msg, rawMsg *waE2E.Message, isViewOnce bool, reactions []*waWeb.Reaction, pollUpdates []*waWeb.PollUpdate,
 ) (*bridgev2.BackfillMessage, *wadb.MediaRequest) {
 	// New messages turn these into edits, but in backfill we only have the last version,
 	// so no need to do the edit thing. Instead, just unwrap the message.
@@ -1267,5 +1269,56 @@ func (wa *WhatsAppClient) convertHistorySyncMessage(
 			Emoji:      reaction.GetText(),
 		})
 	}
+	if len(pollUpdates) > 0 && len(wrapped.Parts) > 0 && wrapped.Parts[0].Type == event.EventUnstablePollStart {
+		wrapped.PollVotes = wa.convertHistorySyncPollVotes(ctx, info, pollUpdates)
+	}
 	return wrapped, mediaReq
+}
+
+func (wa *WhatsAppClient) convertHistorySyncPollVotes(ctx context.Context, info *types.MessageInfo, updates []*waWeb.PollUpdate) []*bridgev2.BackfillPollVote {
+	votes := make([]*bridgev2.BackfillPollVote, 0, len(updates))
+	for _, update := range updates {
+		key := update.GetPollUpdateMessageKey()
+		if update.GetVote() == nil || key.GetID() == "" {
+			continue
+		}
+		var sender, senderAlt types.JID
+		if key.GetFromMe() {
+			// Same sender as whatsmeow's ParseWebMessage, so the ID matches the vote if it was bridged live.
+			if info.Chat.Server == types.HiddenUserServer {
+				sender = wa.GetLID()
+			} else {
+				sender = wa.JID.ToNonAD()
+				senderAlt = wa.GetLID()
+			}
+		} else if key.GetParticipant() != "" {
+			sender, _ = types.ParseJID(key.GetParticipant())
+		} else if info.Chat.Server == types.DefaultUserServer || info.Chat.Server == types.HiddenUserServer || info.Chat.Server == types.BotServer {
+			sender = info.Chat
+		}
+		if sender.IsEmpty() {
+			continue
+		}
+		sender = sender.ToNonAD()
+		if sender.Server == types.DefaultUserServer && senderAlt.IsEmpty() {
+			lid, err := wa.GetStore().LIDs.GetLIDForPN(ctx, sender)
+			if err != nil {
+				zerolog.Ctx(ctx).Err(err).Stringer("pn", sender).Msg("Failed to get LID for poll voter in history sync")
+			} else if !lid.IsEmpty() {
+				senderAlt = lid
+			}
+		}
+		answers := exslices.CastFunc(update.GetVote().GetSelectedOptions(), hex.EncodeToString)
+		var ts time.Time
+		if update.GetSenderTimestampMS() > 0 {
+			ts = time.UnixMilli(update.GetSenderTimestampMS())
+		}
+		votes = append(votes, &bridgev2.BackfillPollVote{
+			ID:        waid.MakeMessageIDWithAltSender(info.Chat, sender, senderAlt, key.GetID()),
+			Timestamp: ts,
+			Sender:    wa.makeEventSender(ctx, pickLID(sender, senderAlt)),
+			Answers:   answers,
+		})
+	}
+	return votes
 }
