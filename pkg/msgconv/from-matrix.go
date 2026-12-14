@@ -270,7 +270,7 @@ func (mc *MessageConverter) EditToWhatsApp(
 		}
 		ctx = context.WithValue(ctx, contextKeyClient, client)
 		ctx = context.WithValue(ctx, contextKeyPortal, portal)
-		contextInfo := mc.generateContextInfo(ctx, nil, content.RelatesTo, portal, content.BeeperDisappearingTimer, mc.allowRoomMention(ctx, portal, origSender, content.Mentions))
+		contextInfo := mc.generateContextInfo(ctx, nil, content.RelatesTo, portal, content.BeeperDisappearingTimer, mc.allowRoomMention(ctx, portal, origSender, content.Mentions), false)
 		caption := proto.String(mc.parseCaption(ctx, content, contextInfo))
 		if content.MsgType == event.MsgVideo || content.GetInfo().MimeType == "image/gif" {
 			return &waE2E.Message{VideoMessage: &waE2E.VideoMessage{Caption: caption, ContextInfo: contextInfo}}, nil
