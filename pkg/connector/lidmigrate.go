@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -36,7 +37,7 @@ import (
 )
 
 func (wa *WhatsAppClient) FindAltTargetMessage(ctx context.Context, targetMsg networkid.MessageID, evt bridgev2.RemoteEventWithTargetMessage) (alts []networkid.MessageID, err error) {
-	if targetMsg == "" {
+	if targetMsg == "" || strings.HasPrefix(string(targetMsg), "fake:") {
 		return nil, nil
 	}
 	parsed, err := waid.ParseMessageID(targetMsg)

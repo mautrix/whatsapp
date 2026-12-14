@@ -87,6 +87,9 @@ func (wa *WhatsAppClient) HandleMatrixPollStart(ctx context.Context, msg *bridge
 }
 
 func (wa *WhatsAppClient) HandleMatrixPollVote(ctx context.Context, msg *bridgev2.MatrixPollVote) (result *bridgev2.MatrixMessageResponse, retErr error) {
+	if meta, ok := msg.VoteTo.Metadata.(*waid.MessageMetadata); ok && meta.MuseApproval != nil {
+		return wa.handleMuseApprovalVote(ctx, msg, meta.MuseApproval)
+	}
 	waMsg, err := wa.Main.MsgConv.PollVoteToWhatsApp(ctx, wa.Client, msg.Content, msg.VoteTo)
 	if err != nil {
 		return nil, wrapConversionError(fmt.Errorf("failed to convert poll vote: %w", err))
