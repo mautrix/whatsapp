@@ -32,6 +32,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -141,6 +142,9 @@ func (wa *WhatsAppClient) saveWAHistorySyncNotification(ctx context.Context, evt
 	if err != nil {
 		wa.UserLogin.Log.Err(err).Msg("Failed to store history sync notification in queue")
 		return
+	}
+	if evt.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
+		wa.markOnDemandHistorySyncRequestAnswered(evt.GetPeerDataRequestSessionID())
 	}
 	wa.UserLogin.Log.Debug().
 		Stringer("sync_type", evt.GetSyncType()).
@@ -933,7 +937,10 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		}
 	}
 	msgID := wa.Client.GenerateMessageID()
-	if !wa.startOnDemandHistorySyncRequest(ctx, portalJID, msgID) {
+	started, err := wa.startOnDemandHistorySyncRequest(ctx, portalJID, msgID)
+	if err != nil {
+		return nil, err
+	} else if !started {
 		return &bridgev2.FetchMessagesResponse{
 			HasMore: true,
 			Pending: true,
@@ -970,6 +977,9 @@ func (wa *WhatsAppClient) fetchMessagesFromPhone(ctx context.Context, portalJID 
 		wa.onDemandHistorySyncLock.Unlock()
 		return nil, fmt.Errorf("failed to send history sync request: %w", err)
 	}
+	time.AfterFunc(onDemandHistorySyncResponseTimeout, func() {
+		wa.checkOnDemandHistorySyncResponse(portalJID, msgID)
+	})
 	return &bridgev2.FetchMessagesResponse{
 		HasMore: true,
 		Pending: true,
@@ -1002,25 +1012,70 @@ func parseOnDemandAnchorCursor(cursor networkid.PaginationCursor, chatJID types.
 }
 
 type onDemandHistorySyncRequest struct {
-	ID     types.MessageID
-	SentAt time.Time
+	ID       types.MessageID
+	SentAt   time.Time
+	Answered bool
 }
 
-const onDemandHistorySyncRequestTimeout = 1 * time.Hour
+const (
+	onDemandHistorySyncRequestTimeout  = 1 * time.Hour
+	onDemandHistorySyncResponseTimeout = 10 * time.Second
+	onDemandHistorySyncFailureLimit    = 10
+	onDemandHistorySyncCooldown        = 2 * time.Hour
+)
 
-func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, portalJID types.JID, msgID types.MessageID) bool {
+func (wa *WhatsAppClient) startOnDemandHistorySyncRequest(ctx context.Context, portalJID types.JID, msgID types.MessageID) (bool, error) {
 	wa.onDemandHistorySyncLock.Lock()
 	defer wa.onDemandHistorySyncLock.Unlock()
-	if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; inFlight && time.Since(req.SentAt) < onDemandHistorySyncRequestTimeout {
+	if time.Now().Before(wa.onDemandHistorySyncDisabledUntil) {
+		zerolog.Ctx(ctx).Debug().
+			Stringer("portal_jid", portalJID).
+			Time("disabled_until", wa.onDemandHistorySyncDisabledUntil).
+			Msg("Not sending history sync request, too many previous requests went unanswered")
+		return false, bridgev2.RespError(mautrix.MNotFound.WithMessage("On-demand history syncs paused until %s", wa.onDemandHistorySyncDisabledUntil.UTC().Format(time.RFC3339)))
+	} else if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; inFlight && time.Since(req.SentAt) < onDemandHistorySyncRequestTimeout {
 		zerolog.Ctx(ctx).Debug().
 			Str("in_flight_request_msg_id", req.ID).
 			Stringer("portal_jid", portalJID).
 			Time("sent_at", req.SentAt).
 			Msg("Not sending history sync request, previous request is still in flight")
-		return false
+		return false, nil
 	}
 	wa.onDemandHistorySyncRequests[portalJID] = onDemandHistorySyncRequest{ID: msgID, SentAt: time.Now()}
-	return true
+	return true, nil
+}
+
+func (wa *WhatsAppClient) checkOnDemandHistorySyncResponse(portalJID types.JID, msgID types.MessageID) {
+	wa.onDemandHistorySyncLock.Lock()
+	defer wa.onDemandHistorySyncLock.Unlock()
+	now := time.Now()
+	if req, inFlight := wa.onDemandHistorySyncRequests[portalJID]; !inFlight || req.ID != msgID || req.Answered || now.Before(wa.onDemandHistorySyncDisabledUntil) {
+		return
+	} else if wa.onDemandHistorySyncFailures == 0 || now.Sub(wa.onDemandHistorySyncFirstFailure) >= onDemandHistorySyncCooldown {
+		wa.onDemandHistorySyncFailures = 0
+		wa.onDemandHistorySyncFirstFailure = now
+	}
+	wa.onDemandHistorySyncFailures++
+	if wa.onDemandHistorySyncFailures >= onDemandHistorySyncFailureLimit {
+		wa.onDemandHistorySyncDisabledUntil = now.Add(onDemandHistorySyncCooldown)
+		wa.onDemandHistorySyncFailures = 0
+		wa.UserLogin.Log.Warn().
+			Time("disabled_until", wa.onDemandHistorySyncDisabledUntil).
+			Msg("Too many history sync requests went unanswered, pausing on-demand history sync requests")
+	}
+}
+
+func (wa *WhatsAppClient) markOnDemandHistorySyncRequestAnswered(sessionID string) {
+	wa.onDemandHistorySyncLock.Lock()
+	defer wa.onDemandHistorySyncLock.Unlock()
+	for chatJID, req := range wa.onDemandHistorySyncRequests {
+		if req.ID == sessionID {
+			req.Answered = true
+			wa.onDemandHistorySyncRequests[chatJID] = req
+		}
+	}
+	wa.onDemandHistorySyncFailures = 0
+	wa.onDemandHistorySyncDisabledUntil = time.Time{}
 }
 
 func (wa *WhatsAppClient) finishOnDemandHistorySyncRequest(sessionID string) {
