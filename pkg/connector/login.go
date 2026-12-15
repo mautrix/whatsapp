@@ -65,6 +65,7 @@ var (
 		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
 	ErrLoginTimeout         = bridgev2.ErrLoginTimedOut.WithMessage("Entering code or scanning QR timed out. Please try again.")
+	ErrPairingCodeExpired   = bridgev2.ErrLoginTimedOut.WithMessage("The pairing code expired. Please try again.")
 	ErrLoginDisconnected    = bridgev2.ErrLoginDisconnected.WithMessage("Connection to WhatsApp was interrupted while waiting for login. Please try again.")
 	ErrUnexpectedDisconnect = bridgev2.RespError{
 		ErrCode:    "FI.MAU.WHATSAPP.LOGIN_UNEXPECTED_EVENT",
@@ -105,6 +106,7 @@ func (wa *WhatsAppConnector) CreateLogin(_ context.Context, user *bridgev2.User,
 		LoginComplete:       exsync.NewEvent(),
 		PasskeyRequest:      exsync.NewEvent(),
 		PasskeyConfirmation: exsync.NewEvent(),
+		CodeRefresh:         exsync.NewEvent(),
 		ADVRotate:           exsync.NewEvent(),
 		Received515:         exsync.NewEvent(),
 	}, nil
@@ -116,6 +118,7 @@ type WALogin struct {
 	Client    *whatsmeow.Client
 	Log       zerolog.Logger
 	PhoneCode bool
+	Phone     string
 	Timezone  string
 
 	QRs           []string
@@ -132,6 +135,9 @@ type WALogin struct {
 	PasskeyConfirmation     *exsync.Event
 	PasskeyConfirmationData *events.PairPasskeyConfirmation
 	PasskeyConfirmPending   bool
+
+	CodeRefresh       *exsync.Event
+	CodeRefreshManual bool
 
 	ADVRotate *exsync.Event
 
@@ -227,9 +233,14 @@ func (wl *WALogin) SubmitUserInput(ctx context.Context, input map[string]string)
 		wl.Log.Warn().Err(err).Msg("Timed out waiting for connection")
 		return nil, fmt.Errorf("failed to wait for connection: %w", err)
 	}
+	wl.Phone = input["phone_number"]
+	return wl.pairPhone(ctx, true)
+}
+
+func (wl *WALogin) pairPhone(ctx context.Context, showPushNotification bool) (*bridgev2.LoginStep, error) {
 	pairCtx, cancelPair := context.WithTimeout(ctx, LoginPairPhoneWait)
 	defer cancelPair()
-	pairingCode, err := wl.Client.PairPhone(pairCtx, input["phone_number"], true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+	pairingCode, err := wl.Client.PairPhone(pairCtx, wl.Phone, showPushNotification, whatsmeow.PairClientChrome, "Chrome (Linux)")
 	if err != nil {
 		wl.Log.Err(err).Msg("Failed to request phone code login")
 		if errors.Is(err, whatsmeow.ErrPhoneNumberTooShort) {
@@ -325,6 +336,11 @@ func (wl *WALogin) handleEvent(rawEvt any) {
 		wl.PasskeyConfirmationData = evt
 		wl.PasskeyConfirmation.Set()
 		return
+	case *events.PairCodeRefresh:
+		wl.Log.Debug().Bool("force_manual_refresh", evt.ForceManualRefresh).Msg("Phone requested a new pairing code")
+		wl.CodeRefreshManual = evt.ForceManualRefresh
+		wl.CodeRefresh.Set()
+		return
 	case *events.PairPasskeyError:
 		wl.Log.Err(evt.Error).Msg("Got passkey error")
 		wl.LoginError = evt.Error
@@ -382,6 +398,15 @@ func (wl *WALogin) Wait(ctx context.Context) (*bridgev2.LoginStep, error) {
 			return nil, ctx.Err()
 		case <-wl.PasskeyRequest.GetChan():
 			return wl.makePasskeyStep()
+		case <-wl.CodeRefresh.GetChan():
+			wl.CodeRefresh.Clear()
+			if wl.LoginComplete.IsSet() {
+				break
+			} else if wl.CodeRefreshManual {
+				wl.Cancel()
+				return nil, ErrPairingCodeExpired
+			}
+			return wl.pairPhone(ctx, false)
 		case <-wl.LoginComplete.GetChan():
 			// continue
 		}
