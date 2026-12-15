@@ -16,6 +16,7 @@ type Database struct {
 	MediaRequest *MediaRequestQuery
 	HSNotif      *HistorySyncNotificationQuery
 	AvatarCache  *AvatarCacheQuery
+	Scheduled    *ScheduledMessageQuery
 }
 
 func New(bridgeID networkid.BridgeID, db *dbutil.Database, log zerolog.Logger) *Database {
@@ -50,6 +51,10 @@ func New(bridgeID networkid.BridgeID, db *dbutil.Database, log zerolog.Logger) *
 			QueryHelper: dbutil.MakeQueryHelper(db, func(_ *dbutil.QueryHelper[*AvatarCacheEntry]) *AvatarCacheEntry {
 				return &AvatarCacheEntry{}
 			}),
+		},
+		Scheduled: &ScheduledMessageQuery{
+			BridgeID: bridgeID,
+			Database: db,
 		},
 	}
 }
