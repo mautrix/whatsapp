@@ -1,3 +1,28 @@
+# v26.12 (unreleased)
+
+* Added fallback for buttons in native flow messages from WhatsApp.
+* Added fallback text for payment messages.
+* Added support for sending `@room` mentions to WhatsApp.
+* Added placeholder message for unavailable messages in restricted chats.
+* Added support for bridging mark as unread from WhatsApp.
+* Added support for generating thumbnails for videos when sending to WhatsApp,
+  even if the Matrix event doesn't include one.
+* Added support for spoiler flags in media messages from WhatsApp.
+* Added support for bridging sound stickers from WhatsApp.
+* Switched forwarded messages to use [MSC4553].
+* Moved proxy URL config to top level config shared with bridgev2.
+* Changed history sync to ignore HD media duplicates.
+* Changed Matrix caption edit handling to not unnecessarily reupload media,
+  as WhatsApp clients don't allow editing the media anyway.
+* Stopped bridging Meta AI side chat which is never decryptable.
+* Fixed weirdly encoded mp4 videos being unplayable on WhatsApp by remuxing them
+  before sending.
+* Fixed converted stickers from WhatsApp having incorrect file info.
+* Fixed some bot rich response messages failing to parse and being bridged as
+  unrecognized messages.
+
+[MSC4553]: https://github.com/matrix-org/matrix-spec-proposals/pull/4553
+
 # v26.11
 
 * Added indication of which message is being pinned in the pin notice.
