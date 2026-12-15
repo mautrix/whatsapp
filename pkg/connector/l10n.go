@@ -15,9 +15,10 @@ var (
 	msgFieldPhoneName        = L.Define("login.field.phone_number.name", "Phone number")
 	msgFieldPhoneDescription = L.Define("login.field.phone_number.description", "Your WhatsApp phone number in international format")
 
-	msgStepQRInstructions       = L.Define("login.step.qr.instructions", "Scan the QR code with the WhatsApp mobile app to log in")
-	msgStepCodeInstructions     = L.Define("login.step.code.instructions", "Input the pairing code in the WhatsApp mobile app to log in")
-	msgStepCompleteInstructions = L.Define(
+	msgStepQRInstructions             = L.Define("login.step.qr.instructions", "Scan the QR code with the WhatsApp mobile app to log in")
+	msgStepCodeInstructions           = L.Define("login.step.code.instructions", "Input the pairing code in the WhatsApp mobile app to log in")
+	msgStepPasskeyConfirmInstructions = L.Define("login.step.passkey_confirm.instructions", "Check that this code matches the one shown in the WhatsApp mobile app")
+	msgStepCompleteInstructions       = L.Define(
 		"login.step.complete.instructions", "Successfully logged in as {phone}",
 		l10n.WithComment("phone is the international phone number of the WhatsApp account, e.g. +15550100"),
 	)

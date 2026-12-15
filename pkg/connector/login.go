@@ -28,11 +28,12 @@ import (
 )
 
 const (
-	LoginStepIDQR          = "fi.mau.whatsapp.login.qr"
-	LoginStepIDPhoneNumber = "fi.mau.whatsapp.login.phone"
-	LoginStepIDCode        = "fi.mau.whatsapp.login.code"
-	LoginStepIDPasskey     = "fi.mau.whatsapp.login.passkey"
-	LoginStepIDComplete    = "fi.mau.whatsapp.login.complete"
+	LoginStepIDQR             = "fi.mau.whatsapp.login.qr"
+	LoginStepIDPhoneNumber    = "fi.mau.whatsapp.login.phone"
+	LoginStepIDCode           = "fi.mau.whatsapp.login.code"
+	LoginStepIDPasskey        = "fi.mau.whatsapp.login.passkey"
+	LoginStepIDPasskeyConfirm = "fi.mau.whatsapp.login.passkey_confirm"
+	LoginStepIDComplete       = "fi.mau.whatsapp.login.complete"
 
 	LoginFlowIDQR    = "qr"
 	LoginFlowIDPhone = "phone"
@@ -130,6 +131,7 @@ type WALogin struct {
 	PasskeyRequestData      *events.PairPasskeyRequest
 	PasskeyConfirmation     *exsync.Event
 	PasskeyConfirmationData *events.PairPasskeyConfirmation
+	PasskeyConfirmPending   bool
 
 	ADVRotate *exsync.Event
 
@@ -363,7 +365,17 @@ func (wl *WALogin) handleEvent(rawEvt any) {
 }
 
 func (wl *WALogin) Wait(ctx context.Context) (*bridgev2.LoginStep, error) {
-	if wl.PhoneCode {
+	if wl.PasskeyConfirmPending {
+		wl.PasskeyConfirmPending = false
+		select {
+		case <-wl.LoginComplete.GetChan():
+		default:
+			if err := wl.sendPasskeyConfirmation(ctx); err != nil {
+				return nil, err
+			}
+		}
+		return wl.waitPasskeyLoginComplete(ctx)
+	} else if wl.PhoneCode {
 		select {
 		case <-ctx.Done():
 			wl.Cancel()
@@ -513,22 +525,36 @@ func (wl *WALogin) SubmitWebAuthnResponse(ctx context.Context, rawResp json.RawM
 		return nil, ctx.Err()
 	case <-wl.PasskeyConfirmation.GetChan():
 		if !wl.PasskeyConfirmationData.SkipHandoffUX {
-			wl.Cancel()
-			return nil, bridgev2.RespError{
-				ErrCode:        "FI.MAU.WHATSAPP.NOT_IMPLEMENTED",
-				Err:            "Displaying WebAuthn pairing confirmation codes is not yet implemented",
-				StatusCode:     http.StatusBadRequest,
-				LoginErrorKind: mautrix.LoginErrorKindUnsupported,
-			}
+			wl.PasskeyConfirmPending = true
+			return &bridgev2.LoginStep{
+				Type:         bridgev2.LoginStepTypeDisplayAndWait,
+				StepID:       LoginStepIDPasskeyConfirm,
+				Instructions: msgStepPasskeyConfirmInstructions.Message(),
+				DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{
+					Type: bridgev2.LoginDisplayTypeCode,
+					Data: wl.PasskeyConfirmationData.Code,
+				},
+			}, nil
 		}
-		err = wl.Client.SendPasskeyConfirmation(ctx)
-		if err != nil {
-			wl.Log.Err(err).Msg("Failed to send WebAuthn confirmation")
-			wl.Cancel()
-			return nil, wrapWhatsAppRespError(err)
+		if err = wl.sendPasskeyConfirmation(ctx); err != nil {
+			return nil, err
 		}
 	case <-wl.LoginComplete.GetChan():
 	}
+	return wl.waitPasskeyLoginComplete(ctx)
+}
+
+func (wl *WALogin) sendPasskeyConfirmation(ctx context.Context) error {
+	err := wl.Client.SendPasskeyConfirmation(ctx)
+	if err != nil {
+		wl.Log.Err(err).Msg("Failed to send WebAuthn confirmation")
+		wl.Cancel()
+		return wrapWhatsAppRespError(err)
+	}
+	return nil
+}
+
+func (wl *WALogin) waitPasskeyLoginComplete(ctx context.Context) (*bridgev2.LoginStep, error) {
 	select {
 	case <-ctx.Done():
 		wl.Cancel()
