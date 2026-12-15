@@ -152,6 +152,8 @@ type WhatsAppClient struct {
 
 	previousOwnLIDs     *exsync.Set[types.JID]
 	previousOwnLIDsLock sync.Mutex
+
+	scheduledMsgLock sync.Mutex
 }
 
 var (

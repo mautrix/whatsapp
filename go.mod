@@ -52,3 +52,5 @@ require (
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	maunium.net/go/mauflag v1.0.0 // indirect
 )
+
+replace go.mau.fi/whatsmeow => github.com/iFixRobots/whatsmeow v0.0.0-20261215125003-ce4d33d80530

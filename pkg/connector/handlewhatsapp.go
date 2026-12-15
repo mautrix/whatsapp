@@ -103,6 +103,10 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		success = wa.resyncBlocklist(ctx)()
 	case *events.Message:
 		success = wa.handleWAMessage(ctx, evt)
+	case *events.ScheduledMessagePost:
+		success = wa.handleWAScheduledMessagePost(ctx, evt)
+	case *events.ScheduledMessageReveal:
+		success = wa.handleWAScheduledMessageReveal(ctx, evt)
 	case *events.Receipt:
 		success = wa.handleWAReceipt(ctx, evt)
 	case *events.ChatPresence:
@@ -198,6 +202,7 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 				wa.resyncWASARootSecrets(ctx)
 				wa.requestMuseProfile(ctx)
 				wa.deleteMetaAISideChatPortal(ctx)
+				wa.pruneExpiredScheduledMessages(ctx)
 			}()
 		}
 		if len(wa.GetStore().PushName) > 0 {
@@ -318,6 +323,10 @@ func (wa *WhatsAppClient) ensureAltJIDs(ctx context.Context, info *types.Message
 }
 
 func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Message) (success bool) {
+	return wa.handleWAMessageInner(ctx, evt, true)
+}
+
+func (wa *WhatsAppClient) handleWAMessageInner(ctx context.Context, evt *events.Message, allowConditionalReveal bool) (success bool) {
 	success = true
 	if (evt.Info.Chat == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast) ||
 		(evt.Info.Chat.Server == types.NewsletterServer && wa.disableNewsletter) ||
@@ -360,6 +369,11 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 		evt.UnwrapRaw()
 		parsedMessageType = getMessageType(evt.Message)
 	}
+	if allowConditionalReveal && evt.Message.GetConditionalRevealMessage() != nil {
+		if handled, ok := wa.handleConditionalRevealMessage(ctx, evt); handled {
+			return ok
+		}
+	}
 	wa.UserLogin.Log.Trace().
 		Any("info", evt.Info).
 		Any("payload", evt.Message).
@@ -369,7 +383,9 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 		wa.Main.Bridge.Config.Backfill.Enabled {
 		wa.saveWAHistorySyncNotification(ctx, evt.Message.ProtocolMessage.HistorySyncNotification)
 	}
-	if protocol := evt.Message.GetProtocolMessage(); evt.Info.Chat == types.MuseJID && protocol.GetType() == waE2E.ProtocolMessage_AI_METADATA_OPERATION {
+	if protocol := evt.Message.GetProtocolMessage(); protocol.GetType() == waE2E.ProtocolMessage_MESSAGE_UNSCHEDULE {
+		return wa.handleWAScheduledMessageUnschedule(ctx, evt)
+	} else if evt.Info.Chat == types.MuseJID && protocol.GetType() == waE2E.ProtocolMessage_AI_METADATA_OPERATION {
 		if sync := protocol.GetAiMetadataOperation().GetHatchMetadataSync(); sync != nil {
 			return wa.handleMuseMetadata(ctx, sync.GetData())
 		}
