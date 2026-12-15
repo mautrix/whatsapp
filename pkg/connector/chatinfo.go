@@ -134,6 +134,7 @@ func (wa *WhatsAppClient) applyChatSettings(ctx context.Context, chatID types.JI
 		info.UserLocal.Tag = ptr.Ptr(wa.Main.Config.PinnedTag)
 	} else if chat.Archived {
 		info.UserLocal.Tag = ptr.Ptr(wa.Main.Config.ArchiveTag)
+		info.UserLocal.DoneOnCreate = true
 	}
 }
 
@@ -149,6 +150,7 @@ func (wa *WhatsAppClient) applyHistoryInfo(info *bridgev2.ChatInfo, conv *wadb.C
 		info.UserLocal.Tag = ptr.Ptr(wa.Main.Config.PinnedTag)
 	} else if ptr.Val(conv.Archived) {
 		info.UserLocal.Tag = ptr.Ptr(wa.Main.Config.ArchiveTag)
+		info.UserLocal.DoneOnCreate = true
 	}
 	if info.Disappear == nil && ptr.Val(conv.EphemeralExpiration) > 0 {
 		info.Disappear = &database.DisappearingSetting{
