@@ -60,11 +60,11 @@ func fnAccept(ce *commands.Event) {
 	} else if message == nil {
 		ce.Log.Warn().Stringer("reply_to_mxid", ce.ReplyTo).Msg("Reply target event not found to handle !wa accept command")
 		ce.Reply("Reply event not found")
-	} else if meta := message.Metadata.(*waid.MessageMetadata).GroupInvite; meta == nil {
+	} else if meta := message.Metadata.(*waid.MessageMetadata).GroupInvite; meta == nil || message.Room != ce.Portal.PortalKey {
 		ce.Reply("That doesn't look like a group invite message.")
 	} else if meta.Inviter.User == waid.ParseUserLoginID(ce.Portal.Receiver, 0).User {
 		ce.Reply("You can't accept your own invites")
-	} else if login := ce.Bridge.GetCachedUserLoginByID(ce.Portal.Receiver); login == nil {
+	} else if login := ce.Bridge.GetCachedUserLoginByID(ce.Portal.Receiver); login == nil || login.UserMXID != ce.User.MXID {
 		ce.Reply("Login not found")
 	} else if !login.Client.IsLoggedIn() {
 		ce.Reply("Not logged in")
@@ -106,6 +106,14 @@ func fnSync(ce *commands.Event) {
 		if ce.Portal == nil {
 			ce.Reply("`!wa sync group` can only be used in a portal room.")
 			return
+		}
+		if ce.Portal.Receiver != "" && ce.Portal.Receiver != login.ID {
+			login = ce.Bridge.GetCachedUserLoginByID(ce.Portal.Receiver)
+			if login == nil || login.UserMXID != ce.User.MXID {
+				ce.Reply("Login not found")
+				return
+			}
+			wa = login.Client.(*WhatsAppClient)
 		}
 		login.QueueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
