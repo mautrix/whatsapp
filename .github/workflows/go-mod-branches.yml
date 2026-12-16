@@ -1,0 +1,18 @@
+name: Dependency branches
+
+on:
+  pull_request:
+    paths:
+      - "**/go.mod"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check go.mod dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: beeper/gomodbranch@main
