@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"sync"
@@ -254,6 +255,11 @@ func (wa *WhatsAppConnector) makeDirectMediaResponse(
 	keys *msgconv.FailedMediaKeys,
 	params map[string]string,
 ) (mediaproxy.GetMediaResponse, error) {
+	if mediaType, mediaParams, err := mime.ParseMediaType(mimeType); err != nil {
+		mimeType = ""
+	} else {
+		mimeType = mime.FormatMediaType(mediaType, mediaParams)
+	}
 	return &mediaproxy.GetMediaResponseFile{
 		Callback: func(f *os.File) (*mediaproxy.FileMeta, error) {
 			log := zerolog.Ctx(ctx)
