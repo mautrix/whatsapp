@@ -188,6 +188,9 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 	targetMessage := evt.GetTargetMessage()
 	cacheMessage := targetMessage
 	if evt.isUndecryptableUpsertSubEvent {
+		if existing[0].Metadata.(*waid.MessageMetadata).Error != waid.MsgErrDecryptionFailed {
+			return nil, fmt.Errorf("%w: target message is not undecryptable", bridgev2.ErrIgnoringRemoteEvent)
+		}
 		// TODO db metadata needs to be updated in this case to remove the error
 		editedMsg = evt.Message
 		cacheMessage = evt.GetID()
