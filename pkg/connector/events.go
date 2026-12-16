@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/ptr"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waMmsRetry"
@@ -480,6 +481,8 @@ func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *b
 			content = &museUndecryptableMessageContent
 		}
 	}
+	content = ptr.Clone(content)
+	content.Mentions = &event.Mentions{}
 	// TODO thread root for comments
 	return &bridgev2.ConvertedMessage{
 		Parts: []*bridgev2.ConvertedMessagePart{{
