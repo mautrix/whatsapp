@@ -280,8 +280,11 @@ func PackAnimatedSticker(file *os.File) error {
 
 const maxStickerMetadataSize = 64 * 1024
 
-func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
-	zipReader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+func ExtractAnimatedSticker(file io.ReaderAt, size int64) ([]byte, *StickerMetadata, error) {
+	if size > uploadFileThreshold {
+		return nil, nil, fmt.Errorf("sticker zip is too large (%.2f MiB)", float64(size)/1024/1024)
+	}
+	zipReader, err := zip.NewReader(file, size)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read sticker zip: %w", err)
 	}
@@ -297,7 +300,7 @@ func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
 		_ = animationFile.Close()
 		return nil, nil, fmt.Errorf("animation.json is too large (%.2f MiB)", float64(animationFileInfo.Size())/1024/1024)
 	}
-	data, err = io.ReadAll(animationFile)
+	data, err := io.ReadAll(animationFile)
 	_ = animationFile.Close()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read animation.json: %w", err)
@@ -318,7 +321,7 @@ func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
 }
 
 func (mc *MessageConverter) extractAnimatedSticker(fileInfo *PreparedMedia, data []byte) ([]byte, error) {
-	data, meta, err := ExtractAnimatedSticker(data)
+	data, meta, err := ExtractAnimatedSticker(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, err
 	}

@@ -288,12 +288,10 @@ func (wa *WhatsAppConnector) makeDirectMediaResponse(
 			}
 
 			if mimeType == "application/was" {
-				if _, err := f.Seek(0, io.SeekStart); err != nil {
-					return nil, fmt.Errorf("failed to seek to start of sticker zip: %w", err)
-				} else if zipData, err := io.ReadAll(f); err != nil {
-					return nil, fmt.Errorf("failed to read sticker zip: %w", err)
-				} else if data, _, err := msgconv.ExtractAnimatedSticker(zipData); err != nil {
-					return nil, fmt.Errorf("failed to extract animated sticker: %w %x", err, zipData)
+				if stat, err := f.Stat(); err != nil {
+					return nil, fmt.Errorf("failed to stat sticker zip: %w", err)
+				} else if data, _, err := msgconv.ExtractAnimatedSticker(f, stat.Size()); err != nil {
+					return nil, fmt.Errorf("failed to extract animated sticker: %w", err)
 				} else if _, err := f.WriteAt(data, 0); err != nil {
 					return nil, fmt.Errorf("failed to write animated sticker to file: %w", err)
 				} else if err := f.Truncate(int64(len(data))); err != nil {
