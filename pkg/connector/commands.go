@@ -277,7 +277,7 @@ func fnResolveLink(ce *commands.Event) {
 			ce.Reply("Failed to get group info: %v", err)
 			return
 		}
-		ce.Reply("That invite link points at %s (`%s`)", group.Name, group.JID)
+		ce.ReplyAdvanced(fmt.Sprintf("That invite link points at %s (<code>%s</code>)", html.EscapeString(group.Name), group.JID), false, true)
 	} else if strings.HasPrefix(ce.Args[0], whatsmeow.BusinessMessageLinkPrefix) || strings.HasPrefix(ce.Args[0], whatsmeow.BusinessMessageLinkDirectPrefix) {
 		target, err := wa.Client.ResolveBusinessMessageLink(ce.Ctx, ce.Args[0])
 		if err != nil {
@@ -286,13 +286,9 @@ func fnResolveLink(ce *commands.Event) {
 		}
 		message := ""
 		if len(target.Message) > 0 {
-			parts := strings.Split(target.Message, "\n")
-			for i, part := range parts {
-				parts[i] = "> " + html.EscapeString(part)
-			}
-			message = fmt.Sprintf(" The following prefilled message is attached:\n\n%s", strings.Join(parts, "\n"))
+			message = fmt.Sprintf(" The following prefilled message is attached:<blockquote>%s</blockquote>", html.EscapeString(target.Message))
 		}
-		ce.Reply("That link points at %s (+%s).%s", target.PushName, target.JID.User, message)
+		ce.ReplyAdvanced(fmt.Sprintf("That link points at %s (+%s).%s", html.EscapeString(target.PushName), target.JID.User, message), false, true)
 	} else if strings.HasPrefix(ce.Args[0], whatsmeow.ContactQRLinkPrefix) || strings.HasPrefix(ce.Args[0], whatsmeow.ContactQRLinkDirectPrefix) {
 		target, err := wa.Client.ResolveContactQRLink(ce.Ctx, ce.Args[0])
 		if err != nil {
@@ -300,7 +296,7 @@ func fnResolveLink(ce *commands.Event) {
 			return
 		}
 		if target.PushName != "" {
-			ce.Reply("That link points at %s (+%s)", target.PushName, target.JID.User)
+			ce.ReplyAdvanced(fmt.Sprintf("That link points at %s (+%s)", html.EscapeString(target.PushName), target.JID.User), false, true)
 		} else {
 			ce.Reply("That link points at +%s", target.JID.User)
 		}
