@@ -81,6 +81,8 @@ func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Contex
 	}
 }
 
+const maxRichResponseSpacing = 4
+
 var mdRender = goldmark.New(format.HTMLOptions, goldmark.WithExtensions(extension.Strikethrough, extension.Table, mdext.EscapeHTML, mdext.ShortEmphasis, mdext.Math))
 
 func (mc *MessageConverter) convertRichMarkdownText(ctx context.Context, text *richresponse.GenAIMarkdownTextUXPrimitive, buf *strings.Builder) error {
@@ -181,7 +183,7 @@ func (mc *MessageConverter) convertRichResponsePrimitive(ctx context.Context, pr
 		if p.Spacing <= 1 {
 			buf.WriteString("<hr>")
 		} else {
-			for range p.Spacing {
+			for range min(p.Spacing, maxRichResponseSpacing) {
 				buf.WriteString("<br>")
 			}
 		}
