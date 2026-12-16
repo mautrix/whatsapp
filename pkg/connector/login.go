@@ -406,7 +406,11 @@ func (wl *WALogin) Wait(ctx context.Context) (*bridgev2.LoginStep, error) {
 				wl.Cancel()
 				return nil, ErrPairingCodeExpired
 			}
-			return wl.pairPhone(ctx, false)
+			step, err := wl.pairPhone(ctx, false)
+			if err != nil {
+				wl.Cancel()
+			}
+			return step, err
 		case <-wl.LoginComplete.GetChan():
 			// continue
 		}
