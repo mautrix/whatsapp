@@ -133,6 +133,9 @@ func (mc *MessageConverter) convertRichResponsePrimitive(ctx context.Context, pr
 	case *richresponse.GenATableUXPrimitive:
 		buf.WriteString("<table>")
 		for _, row := range p.Rows {
+			if row == nil {
+				continue
+			}
 			buf.WriteString("<tr>")
 			cellType := "td"
 			if row.IsHeader {
