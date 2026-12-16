@@ -278,6 +278,8 @@ func PackAnimatedSticker(file *os.File) error {
 	return nil
 }
 
+const maxStickerMetadataSize = 64 * 1024
+
 func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
 	zipReader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
@@ -303,7 +305,7 @@ func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
 	var meta StickerMetadata
 	metaFile, err := zipReader.Open("animation/animation.json.overridden_metadata")
 	if err == nil {
-		_ = json.NewDecoder(metaFile).Decode(&meta)
+		_ = json.NewDecoder(io.LimitReader(metaFile, maxStickerMetadataSize)).Decode(&meta)
 		_ = metaFile.Close()
 	}
 	if meta.StickerPackID == "" {
