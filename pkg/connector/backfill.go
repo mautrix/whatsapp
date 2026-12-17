@@ -1153,7 +1153,7 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 				}
 				resp.HasMore = conv.GetEndOfHistoryTransferType() == waHistorySync.Conversation_COMPLETE_BUT_MORE_MESSAGES_REMAIN_ON_PRIMARY
 				resp.AggressiveDeduplication = true
-				if len(resp.Messages) == 0 && resp.HasMore {
+				if resp.HasMore {
 					resp.Cursor = makeOnDemandAnchorCursor(messages[len(messages)-1])
 				}
 				return resp, nil
