@@ -50,6 +50,7 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 
 		historySyncWakeup:         make(chan struct{}, 1),
 		historySyncQueued:         exsync.NewMap[types.JID, time.Time](),
+		forbiddenResyncChecks:     exsync.NewMap[types.JID, time.Time](),
 		resyncQueue:               make(map[types.JID]resyncQueueItem),
 		directMediaRetries:        make(map[networkid.MessageID]*directMediaRetry),
 		mediaRetryLock:            semaphore.NewWeighted(wa.Config.HistorySync.MediaRequests.MaxAsyncHandle),
@@ -114,21 +115,22 @@ type WhatsAppClient struct {
 	mc        atomic.Pointer[mClient]
 	mcLock    sync.Mutex
 
-	historySyncWakeup  chan struct{}
-	historySyncQueued  *exsync.Map[types.JID, time.Time]
-	stopLoops          atomic.Pointer[context.CancelFunc]
-	resyncQueue        map[types.JID]resyncQueueItem
-	resyncQueueLock    sync.Mutex
-	nextResync         time.Time
-	directMediaRetries map[networkid.MessageID]*directMediaRetry
-	directMediaLock    sync.Mutex
-	avatarLock         exsync.KeyedMutex[types.JID]
-	mediaRetryLock     *semaphore.Weighted
-	offlineSyncWaiter  atomic.Pointer[chan error]
-	isNewLogin         bool
-	pushNamesSynced    *exsync.Event
-	lastPresence       types.Presence
-	blocklistLock      sync.Mutex
+	historySyncWakeup     chan struct{}
+	historySyncQueued     *exsync.Map[types.JID, time.Time]
+	forbiddenResyncChecks *exsync.Map[types.JID, time.Time]
+	stopLoops             atomic.Pointer[context.CancelFunc]
+	resyncQueue           map[types.JID]resyncQueueItem
+	resyncQueueLock       sync.Mutex
+	nextResync            time.Time
+	directMediaRetries    map[networkid.MessageID]*directMediaRetry
+	directMediaLock       sync.Mutex
+	avatarLock            exsync.KeyedMutex[types.JID]
+	mediaRetryLock        *semaphore.Weighted
+	offlineSyncWaiter     atomic.Pointer[chan error]
+	isNewLogin            bool
+	pushNamesSynced       *exsync.Event
+	lastPresence          types.Presence
+	blocklistLock         sync.Mutex
 
 	historySyncPortalLock sync.Mutex
 	historySyncPortalGen  uint64
