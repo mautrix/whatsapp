@@ -193,7 +193,7 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		}
 		// TODO db metadata needs to be updated in this case to remove the error
 		editedMsg = evt.Message
-		cacheMessage = evt.GetID()
+		cacheMessage = existing[0].ID
 	} else {
 		editedMsg = events.UnwrapMessage(evt.Message.GetProtocolMessage().GetEditedMessage())
 		meta := existing[0].Metadata.(*waid.MessageMetadata)
@@ -245,7 +245,7 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 	}
 	if evt.isUndecryptableUpsertSubEvent && isFailedMedia(cm) {
 		evt.postHandle = func() {
-			evt.wa.processFailedMedia(ctx, portal.PortalKey, evt.GetID(), cm, false)
+			evt.wa.processFailedMedia(ctx, portal.PortalKey, existing[0].ID, cm, false)
 		}
 	} else if len(cm.Parts) > 0 && cacheMessage != "" {
 		evt.wa.Main.AddMediaEditCache(portal, cacheMessage, cm.Parts[0])
