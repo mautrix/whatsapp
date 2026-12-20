@@ -185,15 +185,13 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 	}
 	var editedMsg *waE2E.Message
 	var previouslyConvertedPart *bridgev2.ConvertedMessagePart
-	targetMessage := evt.GetTargetMessage()
-	cacheMessage := targetMessage
+	targetMessage := existing[0].ID
 	if evt.isUndecryptableUpsertSubEvent {
 		if existing[0].Metadata.(*waid.MessageMetadata).Error != waid.MsgErrDecryptionFailed {
 			return nil, fmt.Errorf("%w: target message is not undecryptable", bridgev2.ErrIgnoringRemoteEvent)
 		}
 		// TODO db metadata needs to be updated in this case to remove the error
 		editedMsg = evt.Message
-		cacheMessage = evt.GetID()
 	} else {
 		editedMsg = events.UnwrapMessage(evt.Message.GetProtocolMessage().GetEditedMessage())
 		meta := existing[0].Metadata.(*waid.MessageMetadata)
@@ -232,9 +230,18 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		}
 	}
 
-	ctx = context.WithValue(ctx, msgconv.ContextKeyEditTargetID, evt.Message.GetProtocolMessage().GetKey().GetID())
+	info := evt.Info
+	editTargetID := evt.Message.GetProtocolMessage().GetKey().GetID()
+	if parsedTarget, err := waid.ParseMessageID(existing[0].ID); err == nil {
+		info.Chat = parsedTarget.Chat
+		info.Sender = parsedTarget.Sender
+		info.Sender.Device = evt.Info.Sender.Device
+		info.SenderAlt = types.EmptyJID
+		editTargetID = parsedTarget.ID
+	}
+	ctx = context.WithValue(ctx, msgconv.ContextKeyEditTargetID, editTargetID)
 	cm := evt.wa.Main.MsgConv.ToMatrix(
-		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &evt.Info, evt.isViewOnce(), false, previouslyConvertedPart,
+		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &info, evt.isViewOnce(), false, previouslyConvertedPart,
 	)
 	evt.addMuseProfile(portal, cm)
 	if !evt.isUndecryptableUpsertSubEvent && existing[0].Metadata.(*waid.MessageMetadata).FromHistoryBundle {
@@ -243,12 +250,16 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 			return nil, err
 		}
 	}
+	if evt.isUndecryptableUpsertSubEvent && len(cm.Parts) > 0 && cm.Parts[0].Type == event.EventSticker {
+		cm.Parts[0].Type = event.EventMessage
+		cm.Parts[0].Content.MsgType = event.MsgImage
+	}
 	if evt.isUndecryptableUpsertSubEvent && isFailedMedia(cm) {
 		evt.postHandle = func() {
-			evt.wa.processFailedMedia(ctx, portal.PortalKey, evt.GetID(), cm, false)
+			evt.wa.processFailedMedia(ctx, portal.PortalKey, targetMessage, cm, false)
 		}
-	} else if len(cm.Parts) > 0 && cacheMessage != "" {
-		evt.wa.Main.AddMediaEditCache(portal, cacheMessage, cm.Parts[0])
+	} else if len(cm.Parts) > 0 && targetMessage != "" {
+		evt.wa.Main.AddMediaEditCache(portal, targetMessage, cm.Parts[0])
 	}
 	editPart := cm.Parts[0].ToEditPart(existing[0])
 	if evt.isUndecryptableUpsertSubEvent || evt.dontRenderEdited {
