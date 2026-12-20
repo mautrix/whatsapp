@@ -394,6 +394,7 @@ func (evt *WAMessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.
 type WANowDecryptableMessage struct {
 	*WAMessageEvent
 	editParts []*database.Message
+	targetID  networkid.MessageID
 }
 
 var (
@@ -406,6 +407,9 @@ func (evt *WANowDecryptableMessage) GetTargetDBMessage() []*database.Message {
 }
 
 func (evt *WANowDecryptableMessage) GetTargetMessage() networkid.MessageID {
+	if evt.targetID != "" {
+		return evt.targetID
+	}
 	return evt.GetID()
 }
 

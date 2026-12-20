@@ -444,10 +444,35 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 		wrappedEvt.isUndecryptableUpsertSubEvent = true
 		// Dispatch directly as edit instead of the usual upsert, so that the message doesn't
 		// get re-bridged if it was deleted before the resend response was received.
-		return wa.UserLogin.QueueRemoteEvent(&WANowDecryptableMessage{WAMessageEvent: wrappedEvt}).Success
+		return wa.UserLogin.QueueRemoteEvent(&WANowDecryptableMessage{
+			WAMessageEvent: wrappedEvt,
+			targetID:       wa.getLIDResendTargetID(ctx, &evt.Info),
+		}).Success
 	}
 
 	return wa.UserLogin.QueueRemoteEvent(wrappedEvt).Success
+}
+
+func (wa *WhatsAppClient) getLIDResendTargetID(ctx context.Context, info *types.MessageInfo) networkid.MessageID {
+	if info.Chat.Server != types.DefaultUserServer || info.SenderAlt.Server != types.HiddenUserServer {
+		return ""
+	}
+	chatLID := info.SenderAlt
+	if info.IsFromMe {
+		chatLID = info.RecipientAlt
+	}
+	if chatLID.Server != types.HiddenUserServer {
+		return ""
+	}
+	pnID := waid.MakeMessageIDWithAltSender(info.Chat, info.Sender, info.SenderAlt, info.ID)
+	existing, err := wa.Main.Bridge.DB.Message.GetFirstPartByID(ctx, wa.UserLogin.ID, pnID)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Str("message_id", info.ID).Msg("Failed to get placeholder message for resend response")
+		return ""
+	} else if existing != nil {
+		return ""
+	}
+	return waid.MakeMessageID(chatLID, info.SenderAlt, info.ID)
 }
 
 func makeHDMediaReplacementEdit(message *waE2E.Message, parentKey *waCommon.MessageKey) (*waE2E.ProtocolMessage, bool) {
