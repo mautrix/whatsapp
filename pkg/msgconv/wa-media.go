@@ -107,7 +107,7 @@ func (mc *MessageConverter) convertMediaMessage(
 			ctx, portal.MXID, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg), getPartID(ctx)),
 		)
 		if err != nil {
-			panic(fmt.Errorf("failed to generate content URI: %w", err))
+			return mc.makeMediaFailure(ctx, preparedMedia, nil, fmt.Errorf("failed to generate content URI: %w", err)), contextInfo
 		}
 		mediaKeys.DirectPath = msg.GetDirectPath()
 		directMediaMeta, err := json.Marshal(mediaKeys)

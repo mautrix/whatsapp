@@ -894,7 +894,7 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 			return nil, fmt.Errorf("failed to ensure alt JIDs for message %s", evt.Info.ID)
 		}
 		if evt.Info.IsFromMe {
-			wa.addPreviousOwnLID(ctx, evt.Info.Sender)
+			wa.addPreviousOwnLID(ctx, pickLID(evt.Info.Sender, evt.Info.SenderAlt))
 		}
 		isViewOnce := evt.IsViewOnce || evt.IsViewOnceV2 || evt.IsViewOnceV2Extension
 		converted, mediaReq := wa.convertHistorySyncMessage(
@@ -1187,7 +1187,7 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 				}
 				resp.HasMore = conv.GetEndOfHistoryTransferType() == waHistorySync.Conversation_COMPLETE_BUT_MORE_MESSAGES_REMAIN_ON_PRIMARY
 				resp.AggressiveDeduplication = true
-				if len(resp.Messages) == 0 && resp.HasMore {
+				if resp.HasMore {
 					resp.Cursor = makeOnDemandAnchorCursor(messages[len(messages)-1])
 				}
 				return resp, nil

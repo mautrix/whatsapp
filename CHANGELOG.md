@@ -1,4 +1,4 @@
-# v26.12 (unreleased)
+# v26.12
 
 * Added fallback for buttons in native flow messages from WhatsApp.
 * Added fallback text for payment messages.

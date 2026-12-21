@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exslices"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -109,7 +110,9 @@ func (mc *MessageConverter) addMentions(ctx context.Context, mentionedJID []stri
 		return
 	}
 	into.EnsureHasHTML()
-	for _, jid := range mentionedJID {
+	bodyReplacements := make([]string, 0, len(mentionedJID)*2)
+	htmlReplacements := make([]string, 0, len(mentionedJID)*2)
+	for _, jid := range exslices.DeduplicateUnsorted(mentionedJID) {
 		parsed, err := types.ParseJID(jid)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Str("jid", jid).Msg("Failed to parse mentioned JID")
@@ -122,9 +125,29 @@ func (mc *MessageConverter) addMentions(ctx context.Context, mentionedJID []stri
 		}
 		into.Mentions.UserIDs = append(into.Mentions.UserIDs, mxid)
 		mentionText := "@" + parsed.User
-		into.Body = strings.ReplaceAll(into.Body, mentionText, displayname)
-		into.FormattedBody = strings.ReplaceAll(into.FormattedBody, mentionText, fmt.Sprintf(`<a href="%s">%s</a>`, mxid.URI().MatrixToURL(), html.EscapeString(displayname)))
+		bodyReplacements = append(bodyReplacements, mentionText, displayname)
+		htmlReplacements = append(htmlReplacements, mentionText, fmt.Sprintf(`<a href="%s">%s</a>`, mxid.URI().MatrixToURL(), html.EscapeString(displayname)))
 	}
+	replaceMentions(into, bodyReplacements, htmlReplacements)
+}
+
+const maxMentionGrowth = 64 * 1024
+
+func mentionGrowth(text string, replacements []string) (growth int) {
+	for i := 0; i < len(replacements); i += 2 {
+		growth += strings.Count(text, replacements[i]) * len(replacements[i+1])
+	}
+	return
+}
+
+func replaceMentions(into *event.MessageEventContent, bodyReplacements, htmlReplacements []string) {
+	if len(bodyReplacements) == 0 ||
+		mentionGrowth(into.Body, bodyReplacements) > maxMentionGrowth ||
+		mentionGrowth(into.FormattedBody, htmlReplacements) > maxMentionGrowth {
+		return
+	}
+	into.Body = strings.NewReplacer(bodyReplacements...).Replace(into.Body)
+	into.FormattedBody = strings.NewReplacer(htmlReplacements...).Replace(into.FormattedBody)
 }
 
 func (mc *MessageConverter) addGroupMentions(groupMentions []*waE2E.GroupMention, into *event.MessageEventContent) {
@@ -132,15 +155,18 @@ func (mc *MessageConverter) addGroupMentions(groupMentions []*waE2E.GroupMention
 		return
 	}
 	into.EnsureHasHTML()
+	bodyReplacements := make([]string, 0, len(groupMentions)*2)
+	htmlReplacements := make([]string, 0, len(groupMentions)*2)
 	for _, mention := range groupMentions {
 		if mention.GetGroupJID() == "" || mention.GetGroupSubject() == "" {
 			continue
 		}
 		mentionText := "@" + mention.GetGroupJID()
 		replacement := "@" + mention.GetGroupSubject()
-		into.Body = strings.ReplaceAll(into.Body, mentionText, replacement)
-		into.FormattedBody = strings.ReplaceAll(into.FormattedBody, mentionText, html.EscapeString(replacement))
+		bodyReplacements = append(bodyReplacements, mentionText, replacement)
+		htmlReplacements = append(htmlReplacements, mentionText, html.EscapeString(replacement))
 	}
+	replaceMentions(into, bodyReplacements, htmlReplacements)
 }
 
 func (mc *MessageConverter) ToMatrix(

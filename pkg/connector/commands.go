@@ -60,11 +60,11 @@ func fnAccept(ce *commands.Event) {
 	} else if message == nil {
 		ce.Log.Warn().Stringer("reply_to_mxid", ce.ReplyTo).Msg("Reply target event not found to handle !wa accept command")
 		ce.Reply("Reply event not found")
-	} else if meta := message.Metadata.(*waid.MessageMetadata).GroupInvite; meta == nil {
+	} else if meta := message.Metadata.(*waid.MessageMetadata).GroupInvite; meta == nil || message.Room != ce.Portal.PortalKey {
 		ce.Reply("That doesn't look like a group invite message.")
 	} else if meta.Inviter.User == waid.ParseUserLoginID(ce.Portal.Receiver, 0).User {
 		ce.Reply("You can't accept your own invites")
-	} else if login := ce.Bridge.GetCachedUserLoginByID(ce.Portal.Receiver); login == nil {
+	} else if login := ce.Bridge.GetCachedUserLoginByID(ce.Portal.Receiver); login == nil || login.UserMXID != ce.User.MXID {
 		ce.Reply("Login not found")
 	} else if !login.Client.IsLoggedIn() {
 		ce.Reply("Not logged in")
@@ -106,6 +106,14 @@ func fnSync(ce *commands.Event) {
 		if ce.Portal == nil {
 			ce.Reply("`!wa sync group` can only be used in a portal room.")
 			return
+		}
+		if ce.Portal.Receiver != "" && ce.Portal.Receiver != login.ID {
+			login = ce.Bridge.GetCachedUserLoginByID(ce.Portal.Receiver)
+			if login == nil || login.UserMXID != ce.User.MXID {
+				ce.Reply("Login not found")
+				return
+			}
+			wa = login.Client.(*WhatsAppClient)
 		}
 		login.QueueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
@@ -277,7 +285,7 @@ func fnResolveLink(ce *commands.Event) {
 			ce.Reply("Failed to get group info: %v", err)
 			return
 		}
-		ce.Reply("That invite link points at %s (`%s`)", group.Name, group.JID)
+		ce.ReplyAdvanced(fmt.Sprintf("That invite link points at %s (<code>%s</code>)", html.EscapeString(group.Name), group.JID), false, true)
 	} else if strings.HasPrefix(ce.Args[0], whatsmeow.BusinessMessageLinkPrefix) || strings.HasPrefix(ce.Args[0], whatsmeow.BusinessMessageLinkDirectPrefix) {
 		target, err := wa.Client.ResolveBusinessMessageLink(ce.Ctx, ce.Args[0])
 		if err != nil {
@@ -286,13 +294,9 @@ func fnResolveLink(ce *commands.Event) {
 		}
 		message := ""
 		if len(target.Message) > 0 {
-			parts := strings.Split(target.Message, "\n")
-			for i, part := range parts {
-				parts[i] = "> " + html.EscapeString(part)
-			}
-			message = fmt.Sprintf(" The following prefilled message is attached:\n\n%s", strings.Join(parts, "\n"))
+			message = fmt.Sprintf(" The following prefilled message is attached:<blockquote>%s</blockquote>", html.EscapeString(target.Message))
 		}
-		ce.Reply("That link points at %s (+%s).%s", target.PushName, target.JID.User, message)
+		ce.ReplyAdvanced(fmt.Sprintf("That link points at %s (+%s).%s", html.EscapeString(target.PushName), target.JID.User, message), false, true)
 	} else if strings.HasPrefix(ce.Args[0], whatsmeow.ContactQRLinkPrefix) || strings.HasPrefix(ce.Args[0], whatsmeow.ContactQRLinkDirectPrefix) {
 		target, err := wa.Client.ResolveContactQRLink(ce.Ctx, ce.Args[0])
 		if err != nil {
@@ -300,7 +304,7 @@ func fnResolveLink(ce *commands.Event) {
 			return
 		}
 		if target.PushName != "" {
-			ce.Reply("That link points at %s (+%s)", target.PushName, target.JID.User)
+			ce.ReplyAdvanced(fmt.Sprintf("That link points at %s (+%s)", html.EscapeString(target.PushName), target.JID.User), false, true)
 		} else {
 			ce.Reply("That link points at +%s", target.JID.User)
 		}

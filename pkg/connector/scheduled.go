@@ -551,7 +551,6 @@ func (wa *WhatsAppClient) handleWAScheduledMessagePost(ctx context.Context, evt 
 			}
 			log.Warn().
 				Str("message_id", pending.MessageID).
-				Str("error_code", evt.ErrorCode).
 				Msg("Dropping failed scheduled message")
 		}
 		wa.scheduledMsgLock.Unlock()
@@ -648,7 +647,7 @@ func (wa *WhatsAppClient) handleWAScheduledMessageReveal(ctx context.Context, ev
 			ChatJID:            evt.ChatJID,
 			SenderJID:          evt.SenderJID,
 			RevealKey:          evt.RevealKey,
-			ScheduledTimestamp: unixOrZero(evt.ScheduledTimestamp),
+			ScheduledTimestamp: unixOrZero(evt.ScheduledTimestamp.Time),
 			CreatedAt:          time.Now().Unix(),
 		})
 		wa.scheduledMsgLock.Unlock()
@@ -673,7 +672,7 @@ func (wa *WhatsAppClient) handleWAScheduledMessageReveal(ctx context.Context, ev
 		var ts time.Time
 		switch {
 		case !evt.ScheduledTimestamp.IsZero():
-			ts = evt.ScheduledTimestamp
+			ts = evt.ScheduledTimestamp.Time
 		case pending.ScheduledTimestamp > 0:
 			ts = time.Unix(pending.ScheduledTimestamp, 0)
 		case !evt.Mex.Timestamp.IsZero():
@@ -696,7 +695,7 @@ func (wa *WhatsAppClient) handleWAScheduledMessageReveal(ctx context.Context, ev
 			ChatJID:            evt.ChatJID,
 			SenderJID:          evt.SenderJID,
 			RevealKey:          evt.RevealKey,
-			ScheduledTimestamp: unixOrZero(evt.ScheduledTimestamp),
+			ScheduledTimestamp: unixOrZero(evt.ScheduledTimestamp.Time),
 			CreatedAt:          time.Now().Unix(),
 		})
 		wa.scheduledMsgLock.Unlock()
@@ -711,10 +710,6 @@ func (wa *WhatsAppClient) handleWAScheduledMessageReveal(ctx context.Context, ev
 func (wa *WhatsAppClient) handleWAScheduledMessageUnschedule(ctx context.Context, evt *events.Message) bool {
 	targetKey := evt.Message.GetProtocolMessage().GetKey()
 	targetMsgID := types.MessageID(targetKey.GetID())
-	var rkid string
-	if evt.Info.MsgMetaInfo.ScheduledMessage != nil {
-		rkid = evt.Info.MsgMetaInfo.ScheduledMessage.RevealKeyID
-	}
 	var extraChats []types.JID
 	if remote := targetKey.GetRemoteJID(); remote != "" {
 		if parsed, err := types.ParseJID(remote); err == nil {
@@ -729,25 +724,6 @@ func (wa *WhatsAppClient) handleWAScheduledMessageUnschedule(ctx context.Context
 
 	deletedAny := false
 	matchedRKIDs := make(map[string]struct{})
-	if rkid != "" {
-		pendings, err := wa.Main.DB.Scheduled.GetPendingByRevealKeyID(ctx, wa.UserLogin.ID, rkid)
-		if err != nil {
-			wa.UserLogin.Log.Err(err).Str("rkid", rkid).Msg("Failed to check pending scheduled message on unschedule")
-			return false
-		}
-		for _, pending := range pendings {
-			if !wa.scheduledJIDMatches(ctx, pending.ChatJID, evt.Info.Chat) ||
-				!wa.scheduledSenderMatches(ctx, pending.IsFromMe, pending.SenderJID, evt.Info.IsFromMe, evt.Info.Sender) {
-				continue
-			}
-			if err = wa.Main.DB.Scheduled.DeletePending(ctx, wa.UserLogin.ID, pending.ChatJID, pending.MessageID); err != nil {
-				wa.UserLogin.Log.Err(err).Str("rkid", rkid).Msg("Failed to delete pending scheduled message on unschedule")
-				return false
-			}
-			deletedAny = true
-			matchedRKIDs[pending.RevealKeyID] = struct{}{}
-		}
-	}
 	if targetMsgID != "" {
 		for _, chatJID := range candidateChats {
 			pending, err := wa.Main.DB.Scheduled.GetPendingByMessageID(ctx, wa.UserLogin.ID, chatJID, targetMsgID)
@@ -774,9 +750,6 @@ func (wa *WhatsAppClient) handleWAScheduledMessageUnschedule(ctx context.Context
 	}
 
 	now := time.Now().Unix()
-	if rkid != "" {
-		matchedRKIDs[rkid] = struct{}{}
-	}
 	for matchedRKID := range matchedRKIDs {
 		for _, kind := range []wadb.OrphanScheduledKeyKind{wadb.OrphanScheduledKeyReveal, wadb.OrphanScheduledKeyPost} {
 			orphan, err := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, matchedRKID, kind)
@@ -832,7 +805,6 @@ func (wa *WhatsAppClient) handleWAScheduledMessageUnschedule(ctx context.Context
 	}
 	wa.UserLogin.Log.Debug().
 		Str("target_message_id", targetMsgID).
-		Str("rkid", rkid).
 		Bool("deleted_pending", deletedAny).
 		Msg("Processed scheduled message unschedule")
 	return true

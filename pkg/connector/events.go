@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/ptr"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waMmsRetry"
@@ -187,6 +188,9 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 	targetMessage := evt.GetTargetMessage()
 	cacheMessage := targetMessage
 	if evt.isUndecryptableUpsertSubEvent {
+		if existing[0].Metadata.(*waid.MessageMetadata).Error != waid.MsgErrDecryptionFailed {
+			return nil, fmt.Errorf("%w: target message is not undecryptable", bridgev2.ErrIgnoringRemoteEvent)
+		}
 		// TODO db metadata needs to be updated in this case to remove the error
 		editedMsg = evt.Message
 		cacheMessage = evt.GetID()
@@ -480,6 +484,8 @@ func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *b
 			content = &museUndecryptableMessageContent
 		}
 	}
+	content = ptr.Clone(content)
+	content.Mentions = &event.Mentions{}
 	// TODO thread root for comments
 	return &bridgev2.ConvertedMessage{
 		Parts: []*bridgev2.ConvertedMessagePart{{

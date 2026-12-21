@@ -1,4 +1,4 @@
--- v14 (compatible with v3+): Add tables for pending scheduled messages and orphan reveal keys
+-- v15 (compatible with v3+): Add tables for pending scheduled messages and orphan reveal keys
 CREATE TABLE whatsapp_pending_scheduled_message (
     bridge_id          TEXT    NOT NULL,
     user_login_id      TEXT    NOT NULL,
