@@ -623,10 +623,11 @@ func (wa *WhatsAppClient) handleWAScheduledMessageReveal(ctx context.Context, ev
 			continue
 		}
 		if pending.IsFromMe {
-			ownedByPost = true
-			continue
-		}
-		if !evt.SenderJID.IsEmpty() && !pending.SenderJID.IsEmpty() && !wa.scheduledJIDMatches(ctx, evt.SenderJID, pending.SenderJID) {
+			if len(pending.EncIV) == 0 || len(pending.RevealKey) == 32 {
+				ownedByPost = true
+				continue
+			}
+		} else if !evt.SenderJID.IsEmpty() && !pending.SenderJID.IsEmpty() && !wa.scheduledJIDMatches(ctx, evt.SenderJID, pending.SenderJID) {
 			continue
 		}
 		matching = append(matching, pending)
