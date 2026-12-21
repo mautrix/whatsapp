@@ -18,8 +18,6 @@ package wadb
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 
 	"go.mau.fi/util/dbutil"
 	"go.mau.fi/whatsmeow/types"
@@ -31,7 +29,6 @@ type OrphanScheduledKeyKind string
 const (
 	OrphanScheduledKeyReveal        OrphanScheduledKeyKind = "reveal"
 	OrphanScheduledKeyPost          OrphanScheduledKeyKind = "post"
-	OrphanScheduledKeyUnschedule    OrphanScheduledKeyKind = "unschedule"
 	OrphanScheduledKeyUnscheduleMsg OrphanScheduledKeyKind = "unschedule_msg"
 )
 
@@ -52,6 +49,20 @@ type PendingScheduledMessage struct {
 	CreatedAt          int64
 }
 
+func (m *PendingScheduledMessage) Scan(row dbutil.Scannable) (*PendingScheduledMessage, error) {
+	return dbutil.ValueOrErr(m, row.Scan(
+		&m.BridgeID, &m.UserLoginID, &m.RevealKeyID, &m.ChatJID, &m.SenderJID, &m.MessageID,
+		&m.IsFromMe, &m.ScheduledTimestamp, &m.RevealKey, &m.Payload, &m.EncIV, &m.OuterContextInfo, &m.InfoJSON, &m.CreatedAt,
+	))
+}
+
+func (m *PendingScheduledMessage) sqlVariables() []any {
+	return []any{
+		m.BridgeID, m.UserLoginID, m.RevealKeyID, m.ChatJID.ToNonAD(), m.SenderJID, m.MessageID,
+		m.IsFromMe, m.ScheduledTimestamp, nonEmptyBytes(m.RevealKey), m.Payload, nonEmptyBytes(m.EncIV), nonEmptyBytes(m.OuterContextInfo), m.InfoJSON, m.CreatedAt,
+	}
+}
+
 type OrphanScheduledKey struct {
 	BridgeID           networkid.BridgeID
 	UserLoginID        networkid.UserLoginID
@@ -66,9 +77,36 @@ type OrphanScheduledKey struct {
 	CreatedAt          int64
 }
 
+func (k *OrphanScheduledKey) Scan(row dbutil.Scannable) (*OrphanScheduledKey, error) {
+	return dbutil.ValueOrErr(k, row.Scan(
+		&k.BridgeID, &k.UserLoginID, &k.RevealKeyID, &k.Kind, &k.ChatJID, &k.SenderJID, &k.IsFromMe,
+		&k.RevealKey, &k.Status, &k.ScheduledTimestamp, &k.CreatedAt,
+	))
+}
+
+func (k *OrphanScheduledKey) sqlVariables() []any {
+	return []any{
+		k.BridgeID, k.UserLoginID, k.RevealKeyID, k.Kind, k.ChatJID.ToNonAD(), k.SenderJID,
+		k.IsFromMe, nonEmptyBytes(k.RevealKey), k.Status, k.ScheduledTimestamp, k.CreatedAt,
+	}
+}
+
 type ScheduledMessageQuery struct {
 	BridgeID networkid.BridgeID
-	*dbutil.Database
+	pending  *dbutil.QueryHelper[*PendingScheduledMessage]
+	orphan   *dbutil.QueryHelper[*OrphanScheduledKey]
+}
+
+func newScheduledMessageQuery(bridgeID networkid.BridgeID, db *dbutil.Database) *ScheduledMessageQuery {
+	return &ScheduledMessageQuery{
+		BridgeID: bridgeID,
+		pending: dbutil.MakeQueryHelper(db, func(_ *dbutil.QueryHelper[*PendingScheduledMessage]) *PendingScheduledMessage {
+			return &PendingScheduledMessage{}
+		}),
+		orphan: dbutil.MakeQueryHelper(db, func(_ *dbutil.QueryHelper[*OrphanScheduledKey]) *OrphanScheduledKey {
+			return &OrphanScheduledKey{}
+		}),
+	}
 }
 
 const (
@@ -99,6 +137,7 @@ const (
 			is_from_me, scheduled_ts, reveal_key, payload, enc_iv, outer_context_info, info_json, created_at
 		FROM whatsapp_pending_scheduled_message
 		WHERE bridge_id=$1 AND user_login_id=$2 AND reveal_key_id=$3
+		ORDER BY created_at ASC, message_id ASC
 	`
 	getPendingScheduledMessageByMsgIDQuery = `
 		SELECT
@@ -156,125 +195,41 @@ func nonEmptyBytes(b []byte) []byte {
 	return b
 }
 
-func scanPendingScheduledMessage(row dbutil.Scannable) (*PendingScheduledMessage, error) {
-	var msg PendingScheduledMessage
-	var chatStr, senderStr string
-	err := row.Scan(
-		&msg.BridgeID, &msg.UserLoginID, &msg.RevealKeyID, &chatStr, &senderStr, &msg.MessageID,
-		&msg.IsFromMe, &msg.ScheduledTimestamp, &msg.RevealKey, &msg.Payload, &msg.EncIV, &msg.OuterContextInfo, &msg.InfoJSON, &msg.CreatedAt,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if chatStr != "" {
-		msg.ChatJID, err = types.ParseJID(chatStr)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if senderStr != "" {
-		msg.SenderJID, err = types.ParseJID(senderStr)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return &msg, nil
-}
-
 func (sq *ScheduledMessageQuery) PutPending(ctx context.Context, msg *PendingScheduledMessage) error {
 	msg.BridgeID = sq.BridgeID
 	msg.ChatJID = msg.ChatJID.ToNonAD()
-	_, err := sq.Exec(
-		ctx, upsertPendingScheduledMessageQuery,
-		msg.BridgeID, msg.UserLoginID, msg.RevealKeyID, msg.ChatJID.String(), msg.SenderJID.String(), msg.MessageID,
-		msg.IsFromMe, msg.ScheduledTimestamp, nonEmptyBytes(msg.RevealKey), msg.Payload, nonEmptyBytes(msg.EncIV), nonEmptyBytes(msg.OuterContextInfo), msg.InfoJSON, msg.CreatedAt,
-	)
-	return err
+	return sq.pending.Exec(ctx, upsertPendingScheduledMessageQuery, msg.sqlVariables()...)
 }
 
 func (sq *ScheduledMessageQuery) GetPendingByRevealKeyID(ctx context.Context, loginID networkid.UserLoginID, revealKeyID string) ([]*PendingScheduledMessage, error) {
-	rows, err := sq.Query(ctx, getPendingScheduledMessagesByRKIDQuery, sq.BridgeID, loginID, revealKeyID)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = rows.Close()
-	}()
-	var result []*PendingScheduledMessage
-	for rows.Next() {
-		msg, scanErr := scanPendingScheduledMessage(rows)
-		if scanErr != nil {
-			return nil, scanErr
-		}
-		result = append(result, msg)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return sq.pending.QueryMany(ctx, getPendingScheduledMessagesByRKIDQuery, sq.BridgeID, loginID, revealKeyID)
 }
 
 func (sq *ScheduledMessageQuery) GetPendingByMessageID(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID, messageID types.MessageID) (*PendingScheduledMessage, error) {
-	msg, err := scanPendingScheduledMessage(sq.QueryRow(ctx, getPendingScheduledMessageByMsgIDQuery, sq.BridgeID, loginID, chatJID.ToNonAD().String(), messageID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return msg, err
+	return sq.pending.QueryOne(ctx, getPendingScheduledMessageByMsgIDQuery, sq.BridgeID, loginID, chatJID.ToNonAD(), messageID)
 }
 
 func (sq *ScheduledMessageQuery) DeletePending(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID, messageID types.MessageID) error {
-	_, err := sq.Exec(ctx, deletePendingScheduledMessageQuery, sq.BridgeID, loginID, chatJID.ToNonAD().String(), messageID)
-	return err
+	return sq.pending.Exec(ctx, deletePendingScheduledMessageQuery, sq.BridgeID, loginID, chatJID.ToNonAD(), messageID)
 }
 
 func (sq *ScheduledMessageQuery) PutOrphanKey(ctx context.Context, key *OrphanScheduledKey) error {
 	key.BridgeID = sq.BridgeID
 	key.ChatJID = key.ChatJID.ToNonAD()
-	_, err := sq.Exec(
-		ctx, upsertOrphanScheduledKeyQuery,
-		key.BridgeID, key.UserLoginID, key.RevealKeyID, string(key.Kind), key.ChatJID.String(), key.SenderJID.String(),
-		key.IsFromMe, nonEmptyBytes(key.RevealKey), key.Status, key.ScheduledTimestamp, key.CreatedAt,
-	)
-	return err
+	return sq.orphan.Exec(ctx, upsertOrphanScheduledKeyQuery, key.sqlVariables()...)
 }
 
 func (sq *ScheduledMessageQuery) GetOrphanKey(ctx context.Context, loginID networkid.UserLoginID, revealKeyID string, kind OrphanScheduledKeyKind) (*OrphanScheduledKey, error) {
-	var key OrphanScheduledKey
-	var kindStr, chatStr, senderStr string
-	err := sq.QueryRow(ctx, getOrphanScheduledKeyQuery, sq.BridgeID, loginID, revealKeyID, string(kind)).Scan(
-		&key.BridgeID, &key.UserLoginID, &key.RevealKeyID, &kindStr, &chatStr, &senderStr, &key.IsFromMe,
-		&key.RevealKey, &key.Status, &key.ScheduledTimestamp, &key.CreatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	}
-	key.Kind = OrphanScheduledKeyKind(kindStr)
-	if chatStr != "" {
-		key.ChatJID, err = types.ParseJID(chatStr)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if senderStr != "" {
-		key.SenderJID, err = types.ParseJID(senderStr)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return &key, nil
+	return sq.orphan.QueryOne(ctx, getOrphanScheduledKeyQuery, sq.BridgeID, loginID, revealKeyID, kind)
 }
 
 func (sq *ScheduledMessageQuery) DeleteOrphanKey(ctx context.Context, loginID networkid.UserLoginID, revealKeyID string, kind OrphanScheduledKeyKind) error {
-	_, err := sq.Exec(ctx, deleteOrphanScheduledKeyQuery, sq.BridgeID, loginID, revealKeyID, string(kind))
-	return err
+	return sq.orphan.Exec(ctx, deleteOrphanScheduledKeyQuery, sq.BridgeID, loginID, revealKeyID, kind)
 }
 
 func (sq *ScheduledMessageQuery) PruneExpired(ctx context.Context, loginID networkid.UserLoginID, cutoffUnix int64) error {
-	if _, err := sq.Exec(ctx, prunePendingScheduledMessagesQuery, sq.BridgeID, loginID, cutoffUnix); err != nil {
+	if err := sq.pending.Exec(ctx, prunePendingScheduledMessagesQuery, sq.BridgeID, loginID, cutoffUnix); err != nil {
 		return err
 	}
-	_, err := sq.Exec(ctx, pruneOrphanScheduledKeysQuery, sq.BridgeID, loginID, cutoffUnix)
-	return err
+	return sq.orphan.Exec(ctx, pruneOrphanScheduledKeysQuery, sq.BridgeID, loginID, cutoffUnix)
 }

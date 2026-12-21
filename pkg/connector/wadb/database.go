@@ -52,9 +52,6 @@ func New(bridgeID networkid.BridgeID, db *dbutil.Database, log zerolog.Logger) *
 				return &AvatarCacheEntry{}
 			}),
 		},
-		Scheduled: &ScheduledMessageQuery{
-			BridgeID: bridgeID,
-			Database: db,
-		},
+		Scheduled: newScheduledMessageQuery(bridgeID, db),
 	}
 }

@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -171,32 +170,19 @@ func (wa *WhatsAppClient) scheduledSenderMatches(ctx context.Context, aFromMe bo
 	return wa.scheduledJIDMatches(ctx, aSender, bSender)
 }
 
-func (wa *WhatsAppClient) candidateJIDs(ctx context.Context, primary types.JID, extras ...types.JID) []types.JID {
-	out := make([]types.JID, 0, 2+len(extras))
-	add := func(j types.JID) {
-		j = j.ToNonAD()
-		if j.IsEmpty() {
-			return
-		}
-		for _, existing := range out {
-			if existing == j {
-				return
-			}
-		}
-		out = append(out, j)
+func (wa *WhatsAppClient) candidateJIDs(ctx context.Context, primary types.JID) []types.JID {
+	primary = primary.ToNonAD()
+	if primary.IsEmpty() {
+		return nil
 	}
-	add(primary)
-	for _, extra := range extras {
-		add(extra)
-	}
-	if devStore := wa.GetStore(); devStore != nil {
-		baseLen := len(out)
-		for i := 0; i < baseLen; i++ {
-			if out[i].Server == types.GroupServer {
-				continue
-			}
-			if alt, err := devStore.GetAltJID(ctx, out[i]); err == nil {
-				add(alt)
+	out := []types.JID{primary}
+	if primary.Server != types.GroupServer {
+		if devStore := wa.GetStore(); devStore != nil {
+			if alt, err := devStore.GetAltJID(ctx, primary); err == nil {
+				alt = alt.ToNonAD()
+				if !alt.IsEmpty() && alt != primary {
+					out = append(out, alt)
+				}
 			}
 		}
 	}
@@ -215,38 +201,23 @@ func (wa *WhatsAppClient) unscheduleSenderKeys(ctx context.Context, isFromMe boo
 	return keys
 }
 
-func unscheduleRKIDKey(rkid, senderKey string) string {
-	return rkid + "/" + senderKey
-}
-
 func unscheduleMsgKey(chatJID types.JID, msgID types.MessageID, senderKey string) string {
 	return chatJID.ToNonAD().String() + "/" + string(msgID) + "/" + senderKey
 }
 
-func (wa *WhatsAppClient) isScheduledMessageUnscheduledLocked(ctx context.Context, chatJID types.JID, msgID types.MessageID, rkid string, isFromMe bool, sender types.JID) (bool, error) {
+func (wa *WhatsAppClient) isScheduledMessageUnscheduledLocked(ctx context.Context, chatJID types.JID, msgID types.MessageID, isFromMe bool, sender types.JID) (bool, error) {
+	if msgID == "" {
+		return false, nil
+	}
 	senderKeys := wa.unscheduleSenderKeys(ctx, isFromMe, sender)
-	if rkid != "" {
+	for _, chat := range wa.candidateJIDs(ctx, chatJID) {
 		for _, senderKey := range senderKeys {
-			tombstone, err := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, unscheduleRKIDKey(rkid, senderKey), wadb.OrphanScheduledKeyUnschedule)
+			tombstone, err := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, unscheduleMsgKey(chat, msgID, senderKey), wadb.OrphanScheduledKeyUnscheduleMsg)
 			if err != nil {
 				return false, err
 			}
-			if tombstone != nil && (tombstone.ChatJID.IsEmpty() || wa.scheduledJIDMatches(ctx, tombstone.ChatJID, chatJID)) {
+			if tombstone != nil {
 				return true, nil
-			}
-		}
-	}
-	if msgID != "" {
-		chats := wa.candidateJIDs(ctx, chatJID)
-		for _, chat := range chats {
-			for _, senderKey := range senderKeys {
-				tombstone, err := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, unscheduleMsgKey(chat, msgID, senderKey), wadb.OrphanScheduledKeyUnscheduleMsg)
-				if err != nil {
-					return false, err
-				}
-				if tombstone != nil {
-					return true, nil
-				}
 			}
 		}
 	}
@@ -337,54 +308,84 @@ func (wa *WhatsAppClient) dispatchRevealedMessage(ctx context.Context, evt *even
 	return wa.handleWAMessageInner(ctx, evt, false)
 }
 
-func (wa *WhatsAppClient) handleConditionalRevealMessage(ctx context.Context, evt *events.Message) (handled bool, success bool) {
+func isHistorySyncScheduledMessage(evt *events.Message) bool {
+	if cr := evt.Message.GetConditionalRevealMessage(); cr != nil {
+		return cr.GetConditionalRevealMessageType() == waE2E.ConditionalRevealMessage_SCHEDULED_MESSAGE
+	}
+	meta := evt.Info.MsgMetaInfo.ScheduledMessage
+	return meta != nil && evt.Info.IsFromMe && meta.RevealKeyID != ""
+}
+
+func (wa *WhatsAppClient) resolveOrParkScheduledMessage(ctx context.Context, evt *events.Message) (revealed *events.Message, consumed *consumedScheduledOrphan, err error) {
 	cr := evt.Message.GetConditionalRevealMessage()
-	if cr == nil || cr.GetConditionalRevealMessageType() != waE2E.ConditionalRevealMessage_SCHEDULED_MESSAGE {
-		return false, true
+	meta := evt.Info.MsgMetaInfo.ScheduledMessage
+
+	var rkid string
+	var scheduledTS time.Time
+	var revealKey, payload, encIV []byte
+	var isFromMe, isOutgoing bool
+
+	if cr != nil {
+		if cr.GetConditionalRevealMessageType() != waE2E.ConditionalRevealMessage_SCHEDULED_MESSAGE {
+			return evt, nil, nil
+		}
+		rkid = cr.GetRevealKeyID()
+		if rkid == "" || len(cr.GetEncPayload()) == 0 || len(cr.GetEncIV()) != 12 {
+			wa.UserLogin.Log.Warn().
+				Str("message_id", evt.Info.ID).
+				Str("rkid", rkid).
+				Int("iv_len", len(cr.GetEncIV())).
+				Int("payload_len", len(cr.GetEncPayload())).
+				Msg("ConditionalRevealMessage missing required fields")
+			return nil, nil, nil
+		}
+		if meta != nil {
+			scheduledTS = meta.ScheduledTimestamp
+			if meta.RevealKeyID == rkid && len(meta.RevealKey) == 32 {
+				isOutgoing = true
+				isFromMe = true
+				revealKey = meta.RevealKey
+			}
+		}
+		if !isOutgoing {
+			isFromMe = evt.Info.IsFromMe
+		}
+		payload = cr.GetEncPayload()
+		encIV = cr.GetEncIV()
+	} else if meta != nil && evt.Info.IsFromMe && meta.RevealKeyID != "" {
+		rkid = meta.RevealKeyID
+		scheduledTS = meta.ScheduledTimestamp
+		revealKey = meta.RevealKey
+		isOutgoing = true
+		isFromMe = true
+	} else {
+		return evt, nil, nil
 	}
-	rkid := cr.GetRevealKeyID()
-	if rkid == "" || len(cr.GetEncPayload()) == 0 || len(cr.GetEncIV()) != 12 {
-		wa.UserLogin.Log.Warn().
-			Str("message_id", evt.Info.ID).
-			Str("rkid", rkid).
-			Int("iv_len", len(cr.GetEncIV())).
-			Int("payload_len", len(cr.GetEncPayload())).
-			Msg("ConditionalRevealMessage missing required fields")
-		return false, true
-	}
+
 	log := wa.UserLogin.Log.With().
 		Str("message_id", evt.Info.ID).
 		Stringer("chat_jid", evt.Info.Chat).
 		Str("rkid", rkid).
 		Logger()
-
 	outerCtxBytes := marshalOuterContextInfo(evt)
-	meta := evt.Info.MsgMetaInfo.ScheduledMessage
-	var scheduledTS time.Time
-	if meta != nil {
-		scheduledTS = meta.ScheduledTimestamp
-	}
-	hasInlineKey := meta != nil && meta.RevealKeyID == rkid && len(meta.RevealKey) == 32
 
 	wa.scheduledMsgLock.Lock()
-	unscheduled, err := wa.isScheduledMessageUnscheduledLocked(ctx, evt.Info.Chat, evt.Info.ID, rkid, evt.Info.IsFromMe, evt.Info.Sender)
+	unscheduled, err := wa.isScheduledMessageUnscheduledLocked(ctx, evt.Info.Chat, evt.Info.ID, isFromMe, evt.Info.Sender)
 	if err != nil {
 		wa.scheduledMsgLock.Unlock()
-		log.Err(err).Msg("Failed to check unschedule state for scheduled message")
-		return true, false
+		return nil, nil, err
 	}
 	if unscheduled {
 		wa.scheduledMsgLock.Unlock()
 		log.Debug().Msg("Dropping scheduled message already marked unscheduled")
-		return true, true
+		return nil, nil, nil
 	}
 
-	if hasInlineKey {
-		orphanPost, err := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, rkid, wadb.OrphanScheduledKeyPost)
-		if err != nil {
+	if isOutgoing {
+		orphanPost, postErr := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, rkid, wadb.OrphanScheduledKeyPost)
+		if postErr != nil {
 			wa.scheduledMsgLock.Unlock()
-			log.Err(err).Msg("Failed to check orphan post status for scheduled message")
-			return true, false
+			return nil, nil, postErr
 		}
 		if orphanPost != nil {
 			if orphanPost.Status != scheduledMessagePostSuccess {
@@ -393,85 +394,64 @@ func (wa *WhatsAppClient) handleConditionalRevealMessage(ctx context.Context, ev
 				}
 				wa.scheduledMsgLock.Unlock()
 				log.Debug().Str("status", orphanPost.Status).Msg("Dropping scheduled message with failed orphan post")
-				return true, true
+				return nil, nil, nil
 			}
 			if orphanPost.ChatJID.IsEmpty() || wa.scheduledJIDMatches(ctx, orphanPost.ChatJID, evt.Info.Chat) {
 				wa.scheduledMsgLock.Unlock()
-				inner, decErr := whatsmeow.DecryptConditionalRevealMessage(cr, meta.RevealKey)
-				if decErr != nil {
-					log.Err(decErr).Msg("Failed to decrypt scheduled message using inline key after orphan post")
-					return true, true
+				inner := evt.RawMessage
+				if cr != nil {
+					var decErr error
+					inner, decErr = whatsmeow.DecryptConditionalRevealMessage(cr, revealKey)
+					if decErr != nil {
+						log.Err(decErr).Msg("Failed to decrypt scheduled message using inline key after orphan post")
+						return nil, nil, nil
+					}
 				}
 				ts := scheduledTS
 				if ts.IsZero() && orphanPost.ScheduledTimestamp > 0 {
 					ts = time.Unix(orphanPost.ScheduledTimestamp, 0)
 				}
-				ok := wa.dispatchRevealedMessage(ctx, evt, inner, outerCtxBytes, ts)
-				if ok {
-					wa.deleteOrphanScheduledKey(ctx, rkid, wadb.OrphanScheduledKeyPost)
+				if !wa.prepareRevealedMessage(ctx, evt, inner, outerCtxBytes, ts) {
+					return nil, nil, nil
 				}
-				return true, ok
+				return evt, &consumedScheduledOrphan{revealKeyID: rkid, kind: wadb.OrphanScheduledKeyPost}, nil
 			}
 		}
-		infoJSON, err := marshalScheduledMessageInfo(evt)
-		if err != nil {
+	} else {
+		orphanReveal, revErr := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, rkid, wadb.OrphanScheduledKeyReveal)
+		if revErr != nil {
 			wa.scheduledMsgLock.Unlock()
-			log.Err(err).Msg("Failed to marshal scheduled message metadata")
-			return true, false
+			return nil, nil, revErr
 		}
-		err = wa.putPendingScheduledCheckedLocked(ctx, &wadb.PendingScheduledMessage{
-			UserLoginID:        wa.UserLogin.ID,
-			RevealKeyID:        rkid,
-			ChatJID:            evt.Info.Chat,
-			SenderJID:          evt.Info.Sender,
-			MessageID:          evt.Info.ID,
-			IsFromMe:           true,
-			ScheduledTimestamp: unixOrZero(scheduledTS),
-			RevealKey:          meta.RevealKey,
-			Payload:            cr.GetEncPayload(),
-			EncIV:              cr.GetEncIV(),
-			OuterContextInfo:   outerCtxBytes,
-			InfoJSON:           infoJSON,
-			CreatedAt:          time.Now().Unix(),
-		})
-		wa.scheduledMsgLock.Unlock()
-		if err != nil {
-			log.Err(err).Msg("Failed to store pending outgoing scheduled message")
-			return true, false
+		if orphanReveal != nil && (orphanReveal.ChatJID.IsEmpty() || wa.scheduledJIDMatches(ctx, orphanReveal.ChatJID, evt.Info.Chat)) &&
+			(evt.Info.IsFromMe || orphanReveal.SenderJID.IsEmpty() || wa.scheduledJIDMatches(ctx, orphanReveal.SenderJID, evt.Info.Sender)) {
+			inner, decErr := whatsmeow.DecryptConditionalRevealMessage(cr, orphanReveal.RevealKey)
+			if decErr == nil {
+				wa.scheduledMsgLock.Unlock()
+				ts := scheduledTS
+				if orphanReveal.ScheduledTimestamp > 0 {
+					ts = time.Unix(orphanReveal.ScheduledTimestamp, 0)
+				}
+				if !wa.prepareRevealedMessage(ctx, evt, inner, outerCtxBytes, ts) {
+					return nil, nil, nil
+				}
+				return evt, &consumedScheduledOrphan{revealKeyID: rkid, kind: wadb.OrphanScheduledKeyReveal}, nil
+			}
+			log.Warn().Err(decErr).Msg("Failed to decrypt scheduled message with orphan reveal key, storing as pending")
 		}
-		log.Debug().Time("scheduled_ts", scheduledTS).Msg("Parked pending outgoing scheduled message")
-		return true, true
 	}
 
-	orphanReveal, err := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, rkid, wadb.OrphanScheduledKeyReveal)
-	if err != nil {
-		wa.scheduledMsgLock.Unlock()
-		log.Err(err).Msg("Failed to check orphan reveal key for scheduled message")
-		return true, false
-	}
-	if orphanReveal != nil && (orphanReveal.ChatJID.IsEmpty() || wa.scheduledJIDMatches(ctx, orphanReveal.ChatJID, evt.Info.Chat)) &&
-		(evt.Info.IsFromMe || orphanReveal.SenderJID.IsEmpty() || wa.scheduledJIDMatches(ctx, orphanReveal.SenderJID, evt.Info.Sender)) {
-		inner, decErr := whatsmeow.DecryptConditionalRevealMessage(cr, orphanReveal.RevealKey)
-		if decErr == nil {
+	if cr == nil {
+		payload, err = proto.Marshal(evt.RawMessage)
+		if err != nil {
 			wa.scheduledMsgLock.Unlock()
-			ts := scheduledTS
-			if orphanReveal.ScheduledTimestamp > 0 {
-				ts = time.Unix(orphanReveal.ScheduledTimestamp, 0)
-			}
-			ok := wa.dispatchRevealedMessage(ctx, evt, inner, outerCtxBytes, ts)
-			if ok {
-				wa.deleteOrphanScheduledKey(ctx, rkid, wadb.OrphanScheduledKeyReveal)
-			}
-			return true, ok
+			return nil, nil, err
 		}
-		log.Warn().Err(decErr).Msg("Failed to decrypt scheduled message with orphan reveal key, storing as pending")
 	}
-
 	infoJSON, err := marshalScheduledMessageInfo(evt)
 	if err != nil {
 		wa.scheduledMsgLock.Unlock()
-		log.Err(err).Msg("Failed to marshal incoming scheduled message metadata")
-		return true, false
+		return nil, nil, err
 	}
 	err = wa.putPendingScheduledCheckedLocked(ctx, &wadb.PendingScheduledMessage{
 		UserLoginID:        wa.UserLogin.ID,
@@ -479,21 +459,44 @@ func (wa *WhatsAppClient) handleConditionalRevealMessage(ctx context.Context, ev
 		ChatJID:            evt.Info.Chat,
 		SenderJID:          evt.Info.Sender,
 		MessageID:          evt.Info.ID,
-		IsFromMe:           evt.Info.IsFromMe,
+		IsFromMe:           isFromMe,
 		ScheduledTimestamp: unixOrZero(scheduledTS),
-		Payload:            cr.GetEncPayload(),
-		EncIV:              cr.GetEncIV(),
+		RevealKey:          revealKey,
+		Payload:            payload,
+		EncIV:              encIV,
 		OuterContextInfo:   outerCtxBytes,
 		InfoJSON:           infoJSON,
 		CreatedAt:          time.Now().Unix(),
 	})
 	wa.scheduledMsgLock.Unlock()
 	if err != nil {
-		log.Err(err).Msg("Failed to store pending incoming scheduled message")
+		return nil, nil, err
+	}
+	log.Debug().Bool("outgoing", isOutgoing).Time("scheduled_ts", scheduledTS).Msg("Parked pending scheduled message")
+	return nil, nil, nil
+}
+
+func (wa *WhatsAppClient) handleConditionalRevealMessage(ctx context.Context, evt *events.Message) (handled bool, success bool) {
+	cr := evt.Message.GetConditionalRevealMessage()
+	if cr == nil || cr.GetConditionalRevealMessageType() != waE2E.ConditionalRevealMessage_SCHEDULED_MESSAGE {
+		return false, true
+	}
+	revealed, consumed, err := wa.resolveOrParkScheduledMessage(ctx, evt)
+	if err != nil {
+		wa.UserLogin.Log.Err(err).
+			Str("message_id", evt.Info.ID).
+			Str("rkid", cr.GetRevealKeyID()).
+			Msg("Failed to handle conditional reveal message")
 		return true, false
 	}
-	log.Debug().Msg("Parked pending incoming scheduled message")
-	return true, true
+	if revealed == nil {
+		return true, true
+	}
+	ok := wa.handleWAMessageInner(ctx, revealed, false)
+	if ok && consumed != nil {
+		wa.deleteOrphanScheduledKey(ctx, consumed.revealKeyID, consumed.kind)
+	}
+	return true, ok
 }
 
 func (wa *WhatsAppClient) handleWAScheduledMessagePost(ctx context.Context, evt *events.ScheduledMessagePost) bool {
@@ -549,33 +552,19 @@ func (wa *WhatsAppClient) handleWAScheduledMessagePost(ctx context.Context, evt 
 				log.Err(err).Str("message_id", pending.MessageID).Msg("Failed to delete failed scheduled message")
 				return false
 			}
-			log.Warn().
-				Str("message_id", pending.MessageID).
-				Msg("Dropping failed scheduled message")
+			log.Warn().Str("message_id", pending.MessageID).Msg("Dropping failed scheduled message")
 		}
 		wa.scheduledMsgLock.Unlock()
 		return true
 	}
-	orphanReveal, err := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, evt.RevealKeyID, wadb.OrphanScheduledKeyReveal)
-	if err != nil {
-		wa.scheduledMsgLock.Unlock()
-		log.Err(err).Msg("Failed to check orphan reveal key for post notification")
-		return false
-	}
 	wa.scheduledMsgLock.Unlock()
 
-	usedOrphanReveal := false
 	for _, pending := range matching {
-		revealKey := pending.RevealKey
-		if len(pending.EncIV) > 0 && len(revealKey) == 0 && orphanReveal != nil && len(orphanReveal.RevealKey) == 32 {
-			revealKey = orphanReveal.RevealKey
-			usedOrphanReveal = true
-		}
-		if len(pending.EncIV) > 0 && len(revealKey) == 0 {
-			log.Warn().Str("message_id", pending.MessageID).Msg("Pending outgoing scheduled message has no reveal key yet, keeping until reveal arrives")
+		if len(pending.EncIV) > 0 && len(pending.RevealKey) != 32 {
+			log.Warn().Str("message_id", pending.MessageID).Msg("Pending outgoing scheduled message missing reveal key")
 			continue
 		}
-		inner, decErr := decodePendingScheduledPayload(pending, revealKey)
+		inner, decErr := decodePendingScheduledPayload(pending, pending.RevealKey)
 		if decErr != nil {
 			log.Err(decErr).Str("message_id", pending.MessageID).Msg("Failed to decode scheduled message on post")
 			continue
@@ -590,16 +579,25 @@ func (wa *WhatsAppClient) handleWAScheduledMessagePost(ctx context.Context, evt 
 		default:
 			ts = time.Now()
 		}
-		ok := wa.dispatchRevealedMessage(ctx, msgEvt, inner, pending.OuterContextInfo, ts)
-		if !ok {
+		if !wa.dispatchRevealedMessage(ctx, msgEvt, inner, pending.OuterContextInfo, ts) {
 			return false
 		}
 		wa.deletePendingScheduledMessage(ctx, pending.ChatJID, pending.MessageID)
 	}
-	if usedOrphanReveal {
-		wa.deleteOrphanScheduledKey(ctx, evt.RevealKeyID, wadb.OrphanScheduledKeyReveal)
-	}
 	return true
+}
+
+func (wa *WhatsAppClient) putOrphanRevealKeyLocked(ctx context.Context, evt *events.ScheduledMessageReveal) error {
+	return wa.Main.DB.Scheduled.PutOrphanKey(ctx, &wadb.OrphanScheduledKey{
+		UserLoginID:        wa.UserLogin.ID,
+		RevealKeyID:        evt.RevealKeyID,
+		Kind:               wadb.OrphanScheduledKeyReveal,
+		ChatJID:            evt.ChatJID,
+		SenderJID:          evt.SenderJID,
+		RevealKey:          evt.RevealKey,
+		ScheduledTimestamp: unixOrZero(evt.ScheduledTimestamp.Time),
+		CreatedAt:          time.Now().Unix(),
+	})
 }
 
 func (wa *WhatsAppClient) handleWAScheduledMessageReveal(ctx context.Context, evt *events.ScheduledMessageReveal) bool {
@@ -625,31 +623,21 @@ func (wa *WhatsAppClient) handleWAScheduledMessageReveal(ctx context.Context, ev
 			continue
 		}
 		if pending.IsFromMe {
-			if len(pending.EncIV) == 0 || len(pending.RevealKey) == 32 {
-				ownedByPost = true
-				continue
-			}
-		} else if !evt.SenderJID.IsEmpty() && !pending.SenderJID.IsEmpty() && !wa.scheduledJIDMatches(ctx, evt.SenderJID, pending.SenderJID) {
+			ownedByPost = true
+			continue
+		}
+		if !evt.SenderJID.IsEmpty() && !pending.SenderJID.IsEmpty() && !wa.scheduledJIDMatches(ctx, evt.SenderJID, pending.SenderJID) {
 			continue
 		}
 		matching = append(matching, pending)
 	}
 	if len(matching) == 0 {
-		if ownedByPost {
+		if len(pendings) > 0 {
 			wa.scheduledMsgLock.Unlock()
-			log.Debug().Msg("Skipping reveal notification for sender-originated scheduled message with inline key")
+			log.Debug().Bool("owned_by_post", ownedByPost).Msg("Ignoring reveal notification that did not match stored pending scheduled message")
 			return true
 		}
-		err = wa.Main.DB.Scheduled.PutOrphanKey(ctx, &wadb.OrphanScheduledKey{
-			UserLoginID:        wa.UserLogin.ID,
-			RevealKeyID:        evt.RevealKeyID,
-			Kind:               wadb.OrphanScheduledKeyReveal,
-			ChatJID:            evt.ChatJID,
-			SenderJID:          evt.SenderJID,
-			RevealKey:          evt.RevealKey,
-			ScheduledTimestamp: unixOrZero(evt.ScheduledTimestamp.Time),
-			CreatedAt:          time.Now().Unix(),
-		})
+		err = wa.putOrphanRevealKeyLocked(ctx, evt)
 		wa.scheduledMsgLock.Unlock()
 		if err != nil {
 			log.Err(err).Msg("Failed to store orphan scheduled message reveal key")
@@ -680,24 +668,14 @@ func (wa *WhatsAppClient) handleWAScheduledMessageReveal(ctx context.Context, ev
 		default:
 			ts = time.Now()
 		}
-		ok := wa.dispatchRevealedMessage(ctx, msgEvt, inner, pending.OuterContextInfo, ts)
-		if !ok {
+		if !wa.dispatchRevealedMessage(ctx, msgEvt, inner, pending.OuterContextInfo, ts) {
 			return false
 		}
 		wa.deletePendingScheduledMessage(ctx, pending.ChatJID, pending.MessageID)
 	}
 	if !decryptedAny && !ownedByPost {
 		wa.scheduledMsgLock.Lock()
-		err = wa.Main.DB.Scheduled.PutOrphanKey(ctx, &wadb.OrphanScheduledKey{
-			UserLoginID:        wa.UserLogin.ID,
-			RevealKeyID:        evt.RevealKeyID,
-			Kind:               wadb.OrphanScheduledKeyReveal,
-			ChatJID:            evt.ChatJID,
-			SenderJID:          evt.SenderJID,
-			RevealKey:          evt.RevealKey,
-			ScheduledTimestamp: unixOrZero(evt.ScheduledTimestamp.Time),
-			CreatedAt:          time.Now().Unix(),
-		})
+		err = wa.putOrphanRevealKeyLocked(ctx, evt)
 		wa.scheduledMsgLock.Unlock()
 		if err != nil {
 			log.Err(err).Msg("Failed to store orphan scheduled message reveal key after mismatch")
@@ -708,15 +686,8 @@ func (wa *WhatsAppClient) handleWAScheduledMessageReveal(ctx context.Context, ev
 }
 
 func (wa *WhatsAppClient) handleWAScheduledMessageUnschedule(ctx context.Context, evt *events.Message) bool {
-	targetKey := evt.Message.GetProtocolMessage().GetKey()
-	targetMsgID := types.MessageID(targetKey.GetID())
-	var extraChats []types.JID
-	if remote := targetKey.GetRemoteJID(); remote != "" {
-		if parsed, err := types.ParseJID(remote); err == nil {
-			extraChats = append(extraChats, parsed)
-		}
-	}
-	candidateChats := wa.candidateJIDs(ctx, evt.Info.Chat, extraChats...)
+	targetMsgID := types.MessageID(evt.Message.GetProtocolMessage().GetKey().GetID())
+	candidateChats := wa.candidateJIDs(ctx, evt.Info.Chat)
 	senderKeys := wa.unscheduleSenderKeys(ctx, evt.Info.IsFromMe, evt.Info.Sender)
 
 	wa.scheduledMsgLock.Lock()
@@ -749,7 +720,6 @@ func (wa *WhatsAppClient) handleWAScheduledMessageUnschedule(ctx context.Context
 		}
 	}
 
-	now := time.Now().Unix()
 	for matchedRKID := range matchedRKIDs {
 		for _, kind := range []wadb.OrphanScheduledKeyKind{wadb.OrphanScheduledKeyReveal, wadb.OrphanScheduledKeyPost} {
 			orphan, err := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, matchedRKID, kind)
@@ -770,22 +740,9 @@ func (wa *WhatsAppClient) handleWAScheduledMessageUnschedule(ctx context.Context
 				}
 			}
 		}
-		for _, senderKey := range senderKeys {
-			if err := wa.Main.DB.Scheduled.PutOrphanKey(ctx, &wadb.OrphanScheduledKey{
-				UserLoginID: wa.UserLogin.ID,
-				RevealKeyID: unscheduleRKIDKey(matchedRKID, senderKey),
-				Kind:        wadb.OrphanScheduledKeyUnschedule,
-				ChatJID:     evt.Info.Chat,
-				SenderJID:   evt.Info.Sender,
-				IsFromMe:    evt.Info.IsFromMe,
-				Status:      "UNSCHEDULED",
-				CreatedAt:   now,
-			}); err != nil {
-				wa.UserLogin.Log.Err(err).Str("rkid", matchedRKID).Msg("Failed to store unschedule tombstone")
-				return false
-			}
-		}
 	}
+
+	now := time.Now().Unix()
 	if targetMsgID != "" && len(candidateChats) > 0 {
 		for _, senderKey := range senderKeys {
 			if err := wa.Main.DB.Scheduled.PutOrphanKey(ctx, &wadb.OrphanScheduledKey{
@@ -810,14 +767,6 @@ func (wa *WhatsAppClient) handleWAScheduledMessageUnschedule(ctx context.Context
 	return true
 }
 
-func isHistorySyncScheduledMessage(evt *events.Message) bool {
-	if cr := evt.Message.GetConditionalRevealMessage(); cr != nil {
-		return cr.GetConditionalRevealMessageType() == waE2E.ConditionalRevealMessage_SCHEDULED_MESSAGE
-	}
-	meta := evt.Info.MsgMetaInfo.ScheduledMessage
-	return meta != nil && evt.Info.IsFromMe && meta.RevealKeyID != ""
-}
-
 func (wa *WhatsAppClient) resolveOrParkHistorySyncScheduledMessage(ctx context.Context, evt *events.Message) (revealed *events.Message, consumed *consumedScheduledOrphan, err error) {
 	if !isHistorySyncScheduledMessage(evt) {
 		return evt, nil, nil
@@ -825,180 +774,7 @@ func (wa *WhatsAppClient) resolveOrParkHistorySyncScheduledMessage(ctx context.C
 	if !wa.ensureAltJIDs(ctx, &evt.Info.MessageSource, false) {
 		return nil, nil, fmt.Errorf("failed to ensure alt JIDs for scheduled history message %s", evt.Info.ID)
 	}
-	if cr := evt.Message.GetConditionalRevealMessage(); cr != nil {
-		rkid := cr.GetRevealKeyID()
-		if rkid == "" || len(cr.GetEncPayload()) == 0 || len(cr.GetEncIV()) != 12 {
-			return nil, nil, nil
-		}
-		outerCtxBytes := marshalOuterContextInfo(evt)
-		meta := evt.Info.MsgMetaInfo.ScheduledMessage
-		var scheduledTS time.Time
-		if meta != nil {
-			scheduledTS = meta.ScheduledTimestamp
-		}
-		hasInlineKey := meta != nil && meta.RevealKeyID == rkid && len(meta.RevealKey) == 32
-
-		wa.scheduledMsgLock.Lock()
-		unscheduled, checkErr := wa.isScheduledMessageUnscheduledLocked(ctx, evt.Info.Chat, evt.Info.ID, rkid, evt.Info.IsFromMe, evt.Info.Sender)
-		if checkErr != nil {
-			wa.scheduledMsgLock.Unlock()
-			return nil, nil, checkErr
-		}
-		if unscheduled {
-			wa.scheduledMsgLock.Unlock()
-			return nil, nil, nil
-		}
-		if hasInlineKey {
-			orphanPost, postErr := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, rkid, wadb.OrphanScheduledKeyPost)
-			if postErr != nil {
-				wa.scheduledMsgLock.Unlock()
-				return nil, nil, postErr
-			}
-			if orphanPost != nil {
-				if orphanPost.Status != scheduledMessagePostSuccess {
-					_ = wa.Main.DB.Scheduled.DeleteOrphanKey(ctx, wa.UserLogin.ID, rkid, wadb.OrphanScheduledKeyPost)
-					wa.scheduledMsgLock.Unlock()
-					return nil, nil, nil
-				}
-				if orphanPost.ChatJID.IsEmpty() || wa.scheduledJIDMatches(ctx, orphanPost.ChatJID, evt.Info.Chat) {
-					wa.scheduledMsgLock.Unlock()
-					inner, decErr := whatsmeow.DecryptConditionalRevealMessage(cr, meta.RevealKey)
-					if decErr != nil {
-						return nil, nil, nil
-					}
-					ts := scheduledTS
-					if ts.IsZero() && orphanPost.ScheduledTimestamp > 0 {
-						ts = time.Unix(orphanPost.ScheduledTimestamp, 0)
-					}
-					if !wa.prepareRevealedMessage(ctx, evt, inner, outerCtxBytes, ts) {
-						return nil, nil, nil
-					}
-					return evt, &consumedScheduledOrphan{revealKeyID: rkid, kind: wadb.OrphanScheduledKeyPost}, nil
-				}
-			}
-		} else {
-			orphanReveal, revErr := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, rkid, wadb.OrphanScheduledKeyReveal)
-			if revErr != nil {
-				wa.scheduledMsgLock.Unlock()
-				return nil, nil, revErr
-			}
-			if orphanReveal != nil && (orphanReveal.ChatJID.IsEmpty() || wa.scheduledJIDMatches(ctx, orphanReveal.ChatJID, evt.Info.Chat)) &&
-				(evt.Info.IsFromMe || orphanReveal.SenderJID.IsEmpty() || wa.scheduledJIDMatches(ctx, orphanReveal.SenderJID, evt.Info.Sender)) {
-				if inner, decErr := whatsmeow.DecryptConditionalRevealMessage(cr, orphanReveal.RevealKey); decErr == nil {
-					wa.scheduledMsgLock.Unlock()
-					ts := scheduledTS
-					if orphanReveal.ScheduledTimestamp > 0 {
-						ts = time.Unix(orphanReveal.ScheduledTimestamp, 0)
-					}
-					if !wa.prepareRevealedMessage(ctx, evt, inner, outerCtxBytes, ts) {
-						return nil, nil, nil
-					}
-					return evt, &consumedScheduledOrphan{revealKeyID: rkid, kind: wadb.OrphanScheduledKeyReveal}, nil
-				}
-			}
-		}
-		infoJSON, marshalErr := marshalScheduledMessageInfo(evt)
-		if marshalErr != nil {
-			wa.scheduledMsgLock.Unlock()
-			return nil, nil, marshalErr
-		}
-		var revealKey []byte
-		isFromMe := evt.Info.IsFromMe
-		if hasInlineKey {
-			revealKey = meta.RevealKey
-			isFromMe = true
-		}
-		putErr := wa.putPendingScheduledCheckedLocked(ctx, &wadb.PendingScheduledMessage{
-			UserLoginID:        wa.UserLogin.ID,
-			RevealKeyID:        rkid,
-			ChatJID:            evt.Info.Chat,
-			SenderJID:          evt.Info.Sender,
-			MessageID:          evt.Info.ID,
-			IsFromMe:           isFromMe,
-			ScheduledTimestamp: unixOrZero(scheduledTS),
-			RevealKey:          revealKey,
-			Payload:            cr.GetEncPayload(),
-			EncIV:              cr.GetEncIV(),
-			OuterContextInfo:   outerCtxBytes,
-			InfoJSON:           infoJSON,
-			CreatedAt:          time.Now().Unix(),
-		})
-		wa.scheduledMsgLock.Unlock()
-		return nil, nil, putErr
-	}
-
-	meta := evt.Info.MsgMetaInfo.ScheduledMessage
-	rkid := meta.RevealKeyID
-	outerCtxBytes := marshalOuterContextInfo(evt)
-
-	wa.scheduledMsgLock.Lock()
-	unscheduled, checkErr := wa.isScheduledMessageUnscheduledLocked(ctx, evt.Info.Chat, evt.Info.ID, rkid, true, evt.Info.Sender)
-	if checkErr != nil {
-		wa.scheduledMsgLock.Unlock()
-		return nil, nil, checkErr
-	}
-	if unscheduled {
-		wa.scheduledMsgLock.Unlock()
-		return nil, nil, nil
-	}
-	orphan, err := wa.Main.DB.Scheduled.GetOrphanKey(ctx, wa.UserLogin.ID, rkid, wadb.OrphanScheduledKeyPost)
-	if err != nil {
-		wa.scheduledMsgLock.Unlock()
-		return nil, nil, err
-	}
-	if orphan != nil {
-		if orphan.Status != scheduledMessagePostSuccess {
-			_ = wa.Main.DB.Scheduled.DeleteOrphanKey(ctx, wa.UserLogin.ID, rkid, wadb.OrphanScheduledKeyPost)
-			wa.scheduledMsgLock.Unlock()
-			return nil, nil, nil
-		}
-		if orphan.ChatJID.IsEmpty() || wa.scheduledJIDMatches(ctx, orphan.ChatJID, evt.Info.Chat) {
-			wa.scheduledMsgLock.Unlock()
-			ts := meta.ScheduledTimestamp
-			if ts.IsZero() && orphan.ScheduledTimestamp > 0 {
-				ts = time.Unix(orphan.ScheduledTimestamp, 0)
-			}
-			if !wa.prepareRevealedMessage(ctx, evt, evt.RawMessage, outerCtxBytes, ts) {
-				return nil, nil, nil
-			}
-			return evt, &consumedScheduledOrphan{revealKeyID: rkid, kind: wadb.OrphanScheduledKeyPost}, nil
-		}
-	}
-	payload, err := proto.Marshal(evt.RawMessage)
-	if err != nil {
-		wa.scheduledMsgLock.Unlock()
-		return nil, nil, err
-	}
-	infoJSON, err := marshalScheduledMessageInfo(evt)
-	if err != nil {
-		wa.scheduledMsgLock.Unlock()
-		return nil, nil, err
-	}
-	err = wa.putPendingScheduledCheckedLocked(ctx, &wadb.PendingScheduledMessage{
-		UserLoginID:        wa.UserLogin.ID,
-		RevealKeyID:        rkid,
-		ChatJID:            evt.Info.Chat,
-		SenderJID:          evt.Info.Sender,
-		MessageID:          evt.Info.ID,
-		IsFromMe:           true,
-		ScheduledTimestamp: unixOrZero(meta.ScheduledTimestamp),
-		RevealKey:          meta.RevealKey,
-		Payload:            payload,
-		OuterContextInfo:   outerCtxBytes,
-		InfoJSON:           infoJSON,
-		CreatedAt:          time.Now().Unix(),
-	})
-	wa.scheduledMsgLock.Unlock()
-	if err != nil {
-		return nil, nil, err
-	}
-	zerolog.Ctx(ctx).Debug().
-		Str("message_id", evt.Info.ID).
-		Stringer("chat_jid", evt.Info.Chat).
-		Str("rkid", rkid).
-		Time("scheduled_ts", meta.ScheduledTimestamp).
-		Msg("Parked pending history sync scheduled message")
-	return nil, nil, nil
+	return wa.resolveOrParkScheduledMessage(ctx, evt)
 }
 
 func (wa *WhatsAppClient) processStoredHistorySyncScheduledMessages(ctx context.Context, msgs []*events.Message) error {
