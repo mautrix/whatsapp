@@ -14,7 +14,7 @@ require (
 	github.com/yuin/goldmark v1.8.8
 	go.mau.fi/util v0.12.0
 	go.mau.fi/webp v0.3.0
-	go.mau.fi/whatsmeow v0.0.0-20261216173742-6986d8707c02
+	go.mau.fi/whatsmeow v0.0.0-20261221172530-a05cc9d48b9a
 	golang.org/x/image v0.49.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
@@ -52,5 +52,3 @@ require (
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	maunium.net/go/mauflag v1.0.0 // indirect
 )
-
-replace go.mau.fi/whatsmeow => github.com/iFixRobots/whatsmeow v0.0.0-20261221161249-6260d82d6cc9
