@@ -131,6 +131,8 @@ type WhatsAppClient struct {
 	pushNamesSynced       *exsync.Event
 	lastPresence          types.Presence
 	blocklistLock         sync.Mutex
+	// Call IDs answered on another device (callID -> time), see handleWACallTerminate.
+	answeredCalls sync.Map
 
 	historySyncPortalLock sync.Mutex
 	historySyncPortalGen  uint64

@@ -34,6 +34,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 	"maunium.net/go/mautrix/bridgev2/status"
@@ -114,7 +115,9 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		success = wa.handleWACallStart(ctx, evt.GroupJID, evt.CallCreator, evt.CallCreatorAlt, evt.CallID, "", evt.Timestamp)
 	case *events.CallOfferNotice:
 		success = wa.handleWACallStart(ctx, evt.GroupJID, evt.CallCreator, evt.CallCreatorAlt, evt.CallID, evt.Type, evt.Timestamp)
-	case *events.CallTerminate, *events.CallRelayLatency, *events.CallAccept, *events.UnknownCallEvent:
+	case *events.CallTerminate:
+		success = wa.handleWACallTerminate(ctx, evt)
+	case *events.CallRelayLatency, *events.CallAccept, *events.UnknownCallEvent:
 		// ignore
 	case *events.IdentityChange:
 		wa.handleWAIdentityChange(ctx, evt)
@@ -660,10 +663,7 @@ func (wa *WhatsAppClient) handleWALogout(ctx context.Context, reason events.Conn
 
 const callEventMaxAge = 15 * time.Minute
 
-func (wa *WhatsAppClient) handleWACallStart(ctx context.Context, group, sender, senderAlt types.JID, id, callType string, ts time.Time) bool {
-	if !wa.Main.Config.CallStartNotices || time.Since(ts) > callEventMaxAge {
-		return true
-	}
+func (wa *WhatsAppClient) normalizeCallCreator(ctx context.Context, sender, senderAlt types.JID, id string) types.JID {
 	if sender.Server == types.DefaultUserServer && senderAlt.IsEmpty() {
 		senderAlt, _ = wa.GetStore().LIDs.GetLIDForPN(ctx, sender)
 	}
@@ -673,8 +673,16 @@ func (wa *WhatsAppClient) handleWACallStart(ctx context.Context, group, sender, 
 			Stringer("pn", sender).
 			Str("call_id", id).
 			Msg("Forced phone number caller to LID in incoming call")
-		sender, senderAlt = senderAlt, sender
+		return senderAlt
 	}
+	return sender
+}
+
+func (wa *WhatsAppClient) handleWACallStart(ctx context.Context, group, sender, senderAlt types.JID, id, callType string, ts time.Time) bool {
+	if !wa.Main.Config.CallStartNotices || time.Since(ts) > callEventMaxAge {
+		return true
+	}
+	sender = wa.normalizeCallCreator(ctx, sender, senderAlt, id)
 	chat := group
 	if chat.IsEmpty() {
 		chat = sender
@@ -702,14 +710,103 @@ func convertCallStart(ctx context.Context, portal *bridgev2.Portal, intent bridg
 	}
 	return &bridgev2.ConvertedMessage{
 		Parts: []*bridgev2.ConvertedMessagePart{{
-			Type: event.EventMessage,
-			Content: &event.MessageEventContent{
-				MsgType: event.MsgText,
-				Body:    text,
-				BeeperActionMessage: &event.BeeperActionMessage{
-					Type:     event.BeeperActionMessageCall,
-					CallType: event.BeeperActionMessageCallType(callType),
-				},
+			Type:    event.EventMessage,
+			Content: makeCallNoticeContent(text, callType),
+		}},
+	}, nil
+}
+
+func makeCallNoticeContent(text, callType string) *event.MessageEventContent {
+	return &event.MessageEventContent{
+		MsgType: event.MsgText,
+		Body:    text,
+		BeeperActionMessage: &event.BeeperActionMessage{
+			Type:     event.BeeperActionMessageCall,
+			CallType: event.BeeperActionMessageCallType(callType),
+		},
+	}
+}
+
+type callOutcome string
+
+const (
+	callOutcomeAnsweredElsewhere callOutcome = "answered_elsewhere"
+	callOutcomeMissed            callOutcome = "missed"
+)
+
+// callTerminateOutcomes maps the reason attribute of incoming call terminate nodes
+// to the outcome shown in the call notice. Other reasons leave the notice as is.
+var callTerminateOutcomes = map[string]callOutcome{
+	// The call was answered on another device of the user (e.g. the phone).
+	"accepted_elsewhere": callOutcomeAnsweredElsewhere,
+	// Nobody answered before the call stopped ringing.
+	"timeout": callOutcomeMissed,
+	// The caller hung up before anyone answered: the terminate has no reason.
+	// A call answered on the phone gets accepted_elsewhere first, which is
+	// remembered in answeredCalls so a later terminate doesn't undo it.
+	"": callOutcomeMissed,
+}
+
+func (wa *WhatsAppClient) handleWACallTerminate(ctx context.Context, evt *events.CallTerminate) bool {
+	outcome, ok := callTerminateOutcomes[evt.Reason]
+	if !wa.Main.Config.CallStartNotices || !ok {
+		return true
+	}
+	if outcome == callOutcomeAnsweredElsewhere {
+		wa.rememberAnsweredCall(evt.CallID)
+	} else if wa.wasAnsweredCall(evt.CallID) {
+		return true
+	}
+	sender := wa.normalizeCallCreator(ctx, evt.CallCreator, evt.CallCreatorAlt, evt.CallID)
+	chat := evt.GroupJID
+	if chat.IsEmpty() {
+		chat = sender
+	}
+	return wa.UserLogin.QueueRemoteEvent(&simplevent.Message[callOutcome]{
+		EventMeta: simplevent.EventMeta{
+			Type:      bridgev2.RemoteEventEdit,
+			PortalKey: wa.makeWAPortalKey(chat),
+			Sender:    wa.makeEventSender(ctx, sender),
+			Timestamp: evt.Timestamp,
+		},
+		Data:            outcome,
+		TargetMessage:   waid.MakeFakeMessageID(chat, sender, "call-"+evt.CallID),
+		ConvertEditFunc: convertCallOutcome,
+	}).Success
+}
+
+// answeredCallTTL is how long a call answered on another device is remembered,
+// so that a terminate without a reason for it is not taken as a missed call.
+const answeredCallTTL = 6 * time.Hour
+
+func (wa *WhatsAppClient) rememberAnsweredCall(callID string) {
+	now := time.Now()
+	wa.answeredCalls.Range(func(key, value any) bool {
+		if now.Sub(value.(time.Time)) > answeredCallTTL {
+			wa.answeredCalls.Delete(key)
+		}
+		return true
+	})
+	wa.answeredCalls.Store(callID, now)
+}
+
+func (wa *WhatsAppClient) wasAnsweredCall(callID string) bool {
+	at, ok := wa.answeredCalls.Load(callID)
+	return ok && time.Since(at.(time.Time)) <= answeredCallTTL
+}
+
+func convertCallOutcome(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, outcome callOutcome) (*bridgev2.ConvertedEdit, error) {
+	text := "Missed call."
+	if outcome == callOutcomeAnsweredElsewhere {
+		text = "Call answered on another device."
+	}
+	return &bridgev2.ConvertedEdit{
+		ModifiedParts: []*bridgev2.ConvertedEditPart{{
+			Part:    existing[0],
+			Type:    event.EventMessage,
+			Content: makeCallNoticeContent(text, ""),
+			Extra: map[string]any{
+				"fi.mau.whatsapp.call_outcome": outcome,
 			},
 		}},
 	}, nil
