@@ -232,7 +232,7 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 
 	info := evt.Info
 	editTargetID := evt.Message.GetProtocolMessage().GetKey().GetID()
-	if parsedTarget, err := waid.ParseMessageID(existing[0].ID); err == nil {
+	if parsedTarget, err := waid.ParseMessageID(existing[0].ID); err == nil && evt.isUndecryptableUpsertSubEvent {
 		info.Chat = parsedTarget.Chat
 		info.Sender = parsedTarget.Sender
 		info.Sender.Device = evt.Info.Sender.Device
