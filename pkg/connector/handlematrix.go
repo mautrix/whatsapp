@@ -628,8 +628,15 @@ func convertRoomAvatar(data []byte) ([]byte, error) {
 		}
 
 		cropped := image.NewRGBA(image.Rect(0, 0, dstSize, dstSize))
-		draw.BiLinear.Scale(cropped, cropped.Rect, img, squareCrop, draw.Src, nil)
+		draw.Draw(cropped, cropped.Rect, image.White, image.Point{}, draw.Src)
+		draw.BiLinear.Scale(cropped, cropped.Rect, img, squareCrop, draw.Over, nil)
 		img = cropped
+	} else if opaque, ok := img.(interface{ Opaque() bool }); !ok || !opaque.Opaque() {
+		// JPEG has no alpha channel, so put transparent pixels on white instead of black.
+		flattened := image.NewRGBA(img.Bounds())
+		draw.Draw(flattened, flattened.Rect, image.White, image.Point{}, draw.Src)
+		draw.Draw(flattened, flattened.Rect, img, img.Bounds().Min, draw.Over)
+		img = flattened
 	}
 
 	var buf bytes.Buffer
