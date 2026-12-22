@@ -232,17 +232,28 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 		return
 	}
 	pnToLID := wa.getHistorySyncChatLIDs(log.WithContext(ctx), blob)
+	var scheduledMsgs []*events.Message
 	err = wa.Main.DB.DoTxn(ctx, nil, func(ctx context.Context) (innerErr error) {
-		innerErr = wa.handleWAHistorySync(ctx, evt, blob, pnToLID, true)
+		scheduledMsgs, innerErr = wa.handleWAHistorySync(ctx, evt, blob, pnToLID, true)
 		if innerErr != nil {
 			return
 		}
-		innerErr = wa.Main.DB.HSNotif.Delete(ctx, rowid)
-		if innerErr != nil {
-			innerErr = fmt.Errorf("failed to delete queued history sync notification: %w", innerErr)
+		if len(scheduledMsgs) == 0 {
+			innerErr = wa.Main.DB.HSNotif.Delete(ctx, rowid)
+			if innerErr != nil {
+				innerErr = fmt.Errorf("failed to delete queued history sync notification: %w", innerErr)
+			}
 		}
 		return
 	})
+	if err == nil && len(scheduledMsgs) > 0 {
+		err = wa.processStoredHistorySyncScheduledMessages(log.WithContext(ctx), scheduledMsgs)
+		if err == nil {
+			if delErr := wa.Main.DB.HSNotif.Delete(ctx, rowid); delErr != nil {
+				err = fmt.Errorf("failed to delete queued history sync notification: %w", delErr)
+			}
+		}
+	}
 	if err != nil {
 		log.Err(err).Msg("Failed to store history sync notification data")
 		errored = true
@@ -285,9 +296,9 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 	evt *waHistorySync.HistorySync,
 	pnToLID map[types.JID]types.JID,
 	stopOnError bool,
-) error {
+) ([]*events.Message, error) {
 	if evt == nil || evt.SyncType == nil {
-		return nil
+		return nil, nil
 	}
 	log := wa.UserLogin.Log.With().
 		Str("action", "store history sync").
@@ -312,7 +323,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 			Int("recent_sticker_count", len(evt.GetRecentStickers())).
 			Int("past_participant_count", len(evt.GetPastParticipants())).
 			Msg("Ignoring history sync")
-		return nil
+		return nil, nil
 	}
 	log.Info().
 		Int("conversation_count", len(evt.GetConversations())).
@@ -327,6 +338,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 	successfullySavedTotal := 0
 	failedToSaveTotal := 0
 	totalMessageCount := 0
+	var scheduledMsgs []*events.Message
 	for _, conv := range evt.GetConversations() {
 		log := log.With().
 			Int("msg_count", len(conv.GetMessages())).
@@ -412,7 +424,12 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 			lastItemTime = msgEvt.Info.Timestamp
 
 			msgType := getMessageType(msgEvt.Message)
-			if msgType == "ignore" || strings.HasPrefix(msgType, "unknown_protocol_") || isHistoryHDChild(msgEvt) {
+			if msgType == "ignore" || msgType == "unschedule" || strings.HasPrefix(msgType, "unknown_protocol_") || isHistoryHDChild(msgEvt) {
+				ignoredTypes++
+				continue
+			}
+			if isHistorySyncScheduledMessage(msgEvt) {
+				scheduledMsgs = append(scheduledMsgs, msgEvt)
 				ignoredTypes++
 				continue
 			}
@@ -468,7 +485,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 			err = wa.Main.DB.Conversation.Put(ctx, wadb.NewConversation(wa.UserLogin.ID, jid, historyJID, conv, firstItemTime))
 			if err != nil {
 				if stopOnError {
-					return fmt.Errorf("failed to save conversation metadata for %s: %w", jid, err)
+					return nil, fmt.Errorf("failed to save conversation metadata for %s: %w", jid, err)
 				}
 				log.Err(err).Msg("Failed to save conversation metadata")
 				continue
@@ -476,7 +493,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 			err = wa.Main.DB.Message.Put(ctx, wa.UserLogin.ID, jid, messages)
 			if err != nil {
 				if stopOnError {
-					return fmt.Errorf("failed to save messages in %s: %w", jid, err)
+					return nil, fmt.Errorf("failed to save messages in %s: %w", jid, err)
 				}
 				log.Err(err).Msg("Failed to save messages")
 				failedToSaveTotal += len(messages)
@@ -486,7 +503,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 			err = wa.Main.Bridge.DB.BackfillTask.MarkNotDone(ctx, wa.makeWAPortalKey(jid), wa.UserLogin.ID)
 			if err != nil {
 				if stopOnError {
-					return fmt.Errorf("failed to mark backfill task as not done for %s: %w", jid, err)
+					return nil, fmt.Errorf("failed to mark backfill task as not done for %s: %w", jid, err)
 				}
 				log.Err(err).Msg("Failed to mark backfill task as not done")
 			}
@@ -498,7 +515,7 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 		Int("total_message_count", totalMessageCount).
 		Dur("duration", time.Since(start)).
 		Msg("Finished storing history sync")
-	return nil
+	return scheduledMsgs, nil
 }
 
 const historySyncQueuedTimeout = 10 * time.Minute
@@ -824,6 +841,7 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 	newestTS := messages[0].GetMessageTimestamp()
 	convertedMessages := make([]*bridgev2.BackfillMessage, 0, len(messages))
 	var mediaRequests []*wadb.MediaRequest
+	var consumedOrphans []consumedScheduledOrphan
 	dups := make(exmaps.Set[networkid.MessageID])
 	for i, msg := range messages {
 		evt, err := cli.ParseWebMessage(portalJID, msg)
@@ -853,9 +871,22 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 		if isHistoryHDChild(evt) {
 			continue
 		}
+		if isHistorySyncScheduledMessage(evt) {
+			revealed, consumed, schedErr := wa.resolveOrParkHistorySyncScheduledMessage(ctx, evt)
+			if schedErr != nil {
+				return nil, schedErr
+			}
+			if revealed == nil {
+				continue
+			}
+			evt = revealed
+			if consumed != nil {
+				consumedOrphans = append(consumedOrphans, *consumed)
+			}
+		}
 		if !explodeOnError {
 			msgType := getMessageType(evt.Message)
-			if msgType == "ignore" || strings.HasPrefix(msgType, "unknown_protocol_") {
+			if msgType == "ignore" || msgType == "unschedule" || strings.HasPrefix(msgType, "unknown_protocol_") {
 				continue
 			}
 		}
@@ -886,6 +917,9 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 		CompleteCallback: func() {
 			if deleteStored {
 				wa.deleteHistorySyncMessages(ctx, portalJID, max(newestTS, deleteUpTo), oldestTS)
+			}
+			for _, orphan := range consumedOrphans {
+				wa.deleteOrphanScheduledKey(context.WithoutCancel(ctx), orphan.revealKeyID, orphan.kind)
 			}
 			if len(mediaRequests) > 0 {
 				go func(ctx context.Context) {

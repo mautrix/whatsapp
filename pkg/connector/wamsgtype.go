@@ -85,6 +85,8 @@ func getMessageType(waMsg *waE2E.Message) string {
 			return "edit"
 		case waE2E.ProtocolMessage_EPHEMERAL_SETTING:
 			return "disappearing timer change"
+		case waE2E.ProtocolMessage_MESSAGE_UNSCHEDULE:
+			return "unschedule"
 		case waE2E.ProtocolMessage_APP_STATE_SYNC_KEY_SHARE,
 			waE2E.ProtocolMessage_HISTORY_SYNC_NOTIFICATION,
 			waE2E.ProtocolMessage_INITIAL_SECURITY_NOTIFICATION_SETTING_SYNC:
@@ -190,6 +192,8 @@ func getMessageType(waMsg *waE2E.Message) string {
 		return "bot forwarded"
 	case waMsg.AudioStickerMessage != nil:
 		return "audio sticker"
+	case waMsg.ConditionalRevealMessage != nil:
+		return "conditional reveal"
 	case waMsg.SenderKeyDistributionMessage != nil, waMsg.StickerSyncRmrMessage != nil, waMsg.MessageHistoryBundle != nil:
 		return "ignore"
 	default:
