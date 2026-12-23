@@ -72,9 +72,17 @@ func (mc *MessageConverter) convertMediaMessage(
 	}
 	contextInfo = preparedMedia.ContextInfo
 	if cachedPart != nil && msg.GetDirectPath() == "" {
-		cachedPart.Content.Body = preparedMedia.Body
-		cachedPart.Content.Format = preparedMedia.Format
-		cachedPart.Content.FormattedBody = preparedMedia.FormattedBody
+		content := cachedPart.Content
+		forwarded := content.MSC4553Forwarded != nil && content.MSC4553Forwarded.Content != nil
+		if forwarded {
+			content = content.MSC4553Forwarded.Content
+		}
+		content.Body = preparedMedia.Body
+		content.Format = preparedMedia.Format
+		content.FormattedBody = preparedMedia.FormattedBody
+		if forwarded {
+			cachedPart.Content = cachedPart.Content.MSC4553Forwarded.WrapInContent()
+		}
 		return cachedPart, contextInfo
 	}
 	mediaKeys := &FailedMediaKeys{
@@ -88,6 +96,7 @@ func (mc *MessageConverter) convertMediaMessage(
 	if mc.DirectMedia {
 		if preparedMedia.Info.MimeType == "application/was" {
 			preparedMedia.Info.MimeType = "video/lottie+json"
+			preparedMedia.Info.Size = 0
 			preparedMedia.FileName = "sticker.json"
 		}
 		preparedMedia.FillFileName()
@@ -95,10 +104,10 @@ func (mc *MessageConverter) convertMediaMessage(
 		portal := getPortal(ctx)
 		idOverride := getEditTargetID(ctx)
 		preparedMedia.URL, preparedMedia.File, err = portal.Bridge.GenerateContentURI(
-			ctx, portal.MXID, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg)),
+			ctx, portal.MXID, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg), getPartID(ctx)),
 		)
 		if err != nil {
-			panic(fmt.Errorf("failed to generate content URI: %w", err))
+			return mc.makeMediaFailure(ctx, preparedMedia, nil, fmt.Errorf("failed to generate content URI: %w", err)), contextInfo
 		}
 		mediaKeys.DirectPath = msg.GetDirectPath()
 		directMediaMeta, err := json.Marshal(mediaKeys)
@@ -324,11 +333,13 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 		data.MsgType = event.MsgVideo
 		pairedMediaType := msg.GetContextInfo().GetPairedMediaType()
 		if msg.GetGifPlayback() || pairedMediaType == waE2E.ContextInfo_MOTION_PHOTO_PARENT || pairedMediaType == waE2E.ContextInfo_MOTION_PHOTO_CHILD {
-			extraInfo["fi.mau.gif"] = true
-			extraInfo["fi.mau.loop"] = true
-			extraInfo["fi.mau.autoplay"] = true
-			extraInfo["fi.mau.hide_controls"] = true
-			extraInfo["fi.mau.no_audio"] = true
+			data.Info.MauGIF = true
+			data.Info.Extra = map[string]any{
+				"fi.mau.loop":          true,
+				"fi.mau.autoplay":      true,
+				"fi.mau.hide_controls": true,
+				"fi.mau.no_audio":      true,
+			}
 		}
 		data.FileName = "video" + exmime.ExtensionFromMimetype(msg.GetMimetype())
 	default:
@@ -426,6 +437,7 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 		if part.Info.MimeType == "" {
 			part.Info.MimeType = http.DetectContentType(data)
 		}
+		part.Info.Size = len(data)
 		part.FillFileName()
 		part.URL, part.File, err = intent.UploadMedia(ctx, roomID, data, part.FileName, part.Info.MimeType)
 		if err != nil {
@@ -455,7 +467,11 @@ func (mc *MessageConverter) makeMediaFailure(ctx context.Context, mediaInfo *Pre
 	var extra map[string]any
 	var dbMeta any
 	errorMsg := fmt.Sprintf("Failed to bridge %s, please view it on the WhatsApp app", mediaInfo.TypeDescription)
-	if keys != nil && (errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)) {
+	mediaGone := errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
+	if keys == nil && (mediaGone || errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256)) {
+		// Media retry responses have no keys: the phone already re-uploaded the file, so these can't be recovered
+		logLevel = zerolog.DebugLevel
+	} else if keys != nil && mediaGone {
 		logLevel = zerolog.DebugLevel
 		keys.DirectPath = ""
 		mediaInfo.FailedKeys = keys

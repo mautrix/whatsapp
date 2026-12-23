@@ -140,15 +140,18 @@ func sendErrorCode(err error) int {
 func wrapWhatsAppRespError(err error) error {
 	var mapped bridgev2.RespError
 	var disconnectErr *whatsmeow.DisconnectedError
+	var iqErr *whatsmeow.IQError
 	switch {
 	case errors.Is(err, whatsmeow.ErrIQRateOverLimit):
-		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("Rate limited by WhatsApp. Try again later.").WithStatus(http.StatusBadRequest))
+		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("Rate limited by WhatsApp. Try again later.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
 	case errors.Is(err, whatsmeow.ErrNotConnected), errors.Is(err, whatsmeow.ErrClientIsNil), errors.As(err, &disconnectErr):
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Not connected to WhatsApp"))
 	case errors.Is(err, whatsmeow.ErrIQTimedOut), errors.Is(err, context.DeadlineExceeded):
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("WhatsApp didn't respond in time"))
 	case errors.Is(err, whatsmeow.ErrIQForbidden), errors.Is(err, whatsmeow.ErrIQNotAuthorized):
 		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("WhatsApp denied the request"))
+	case errors.As(err, &iqErr) && iqErr.Code == 463:
+		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("WhatsApp has temporarily restricted your account from messaging new contacts"))
 	default:
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Request to WhatsApp failed"))
 	}

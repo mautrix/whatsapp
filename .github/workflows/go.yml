@@ -4,6 +4,7 @@ on: [push, pull_request]
 
 env:
   GOTOOLCHAIN: local
+  GOEXPERIMENT: jsonv2
 
 jobs:
   lint:
@@ -22,9 +23,6 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
           cache: true
-
-      - name: Install libolm
-        run: sudo apt-get install libolm-dev libolm3
 
       - name: Install dependencies
         run: |

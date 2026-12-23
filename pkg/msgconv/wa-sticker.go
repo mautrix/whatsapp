@@ -36,8 +36,8 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/tidwall/gjson"
 	"go.mau.fi/util/exstrings"
+	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/lottie"
-	"go.mau.fi/util/random"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 	"golang.org/x/image/riff"
@@ -164,13 +164,14 @@ func (mc *MessageConverter) DownloadImagePack(ctx context.Context, userLoginID n
 			},
 			TypeDescription: "sticker",
 		}
-		dbKey := database.Key(fmt.Sprintf("stickercache:%x", part.Info.BridgedSticker.ID))
+		dbKey := database.Key(fmt.Sprintf("stickercache:v2:%x", part.Info.BridgedSticker.ID))
 		fixStickerDimensions(part.Info)
 		var packed *event.ImagePackImage
 		if mc.DirectMedia {
 			dbKey = ""
 			if part.Info.MimeType == "application/was" {
 				part.Info.MimeType = "video/lottie+json"
+				part.Info.Size = 0
 			}
 			part.URL, err = mc.Bridge.Matrix.GenerateContentURI(ctx, waid.MakeStickerPackMediaID(pack.StickerPackID, sticker.FileHash, userLoginID))
 			if err != nil {
@@ -221,7 +222,7 @@ func (sm *StickerMetadata) ToMatrix(content *event.MessageEventContent) {
 	if sm == nil {
 		return
 	}
-	if sm.StickerPackID != "" && content.Info.BridgedSticker == nil {
+	if sm.IsFirstPartySticker == 1 && sm.StickerPackID != "" && content.Info.BridgedSticker == nil {
 		content.Info.BridgedSticker = &event.BridgedSticker{
 			Network: StickerSourceID,
 			PackURL: StickerPackURLPrefix + sm.StickerPackID,
@@ -240,26 +241,52 @@ func (sm *StickerMetadata) ToMatrix(content *event.MessageEventContent) {
 const StickerSourceID = "whatsapp"
 const StickerPackURLPrefix = "https://wa.me/stickerpack/"
 
-func PackAnimatedSticker(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	zipWriter := zip.NewWriter(&buf)
+func PackAnimatedSticker(file *os.File) error {
+	stat, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	} else if stat.Size() > uploadFileThreshold {
+		return fmt.Errorf("file is too large (%.2f MiB)", float64(stat.Size())/1024/1024)
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek file: %w", err)
+	}
+	err = file.Truncate(0)
+	if err != nil {
+		return fmt.Errorf("failed to truncate file: %w", err)
+	}
+	zipWriter := zip.NewWriter(file)
 	f, err := zipWriter.Create("animation/animation.json")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create zip entry: %w", err)
+		return fmt.Errorf("failed to create zip entry: %w", err)
 	}
 	_, err = f.Write(data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to write zip entry: %w", err)
+		return fmt.Errorf("failed to write zip entry: %w", err)
 	}
 	err = zipWriter.Close()
 	if err != nil {
-		return nil, fmt.Errorf("failed to close zip writer: %w", err)
+		return fmt.Errorf("failed to close zip writer: %w", err)
 	}
-	return buf.Bytes(), nil
+	_, err = file.Seek(0, io.SeekStart)
+	if err != nil {
+		return fmt.Errorf("failed to seek file: %w", err)
+	}
+	return nil
 }
 
-func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
-	zipReader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+const maxStickerMetadataSize = 64 * 1024
+
+func ExtractAnimatedSticker(file io.ReaderAt, size int64) ([]byte, *StickerMetadata, error) {
+	if size > uploadFileThreshold {
+		return nil, nil, fmt.Errorf("sticker zip is too large (%.2f MiB)", float64(size)/1024/1024)
+	}
+	zipReader, err := zip.NewReader(file, size)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read sticker zip: %w", err)
 	}
@@ -275,7 +302,7 @@ func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
 		_ = animationFile.Close()
 		return nil, nil, fmt.Errorf("animation.json is too large (%.2f MiB)", float64(animationFileInfo.Size())/1024/1024)
 	}
-	data, err = io.ReadAll(animationFile)
+	data, err := io.ReadAll(animationFile)
 	_ = animationFile.Close()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to read animation.json: %w", err)
@@ -283,7 +310,7 @@ func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
 	var meta StickerMetadata
 	metaFile, err := zipReader.Open("animation/animation.json.overridden_metadata")
 	if err == nil {
-		_ = json.NewDecoder(metaFile).Decode(&meta)
+		_ = json.NewDecoder(io.LimitReader(metaFile, maxStickerMetadataSize)).Decode(&meta)
 		_ = metaFile.Close()
 	}
 	if meta.StickerPackID == "" {
@@ -296,7 +323,7 @@ func ExtractAnimatedSticker(data []byte) ([]byte, *StickerMetadata, error) {
 }
 
 func (mc *MessageConverter) extractAnimatedSticker(fileInfo *PreparedMedia, data []byte) ([]byte, error) {
-	data, meta, err := ExtractAnimatedSticker(data)
+	data, meta, err := ExtractAnimatedSticker(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, err
 	}
@@ -320,6 +347,9 @@ func (mc *MessageConverter) convertAnimatedSticker(ctx context.Context, fileInfo
 	}
 	input := bytes.NewReader(data)
 	fileInfo.Info.MimeType = "image/" + c.Target
+	if c.Target == "webm" {
+		fileInfo.Info.MimeType = "video/webm"
+	}
 	fileInfo.FileName = "sticker." + c.Target
 	switch c.Target {
 	case "png":
@@ -331,10 +361,12 @@ func (mc *MessageConverter) convertAnimatedSticker(ctx context.Context, fileInfo
 		err = lottie.Convert(ctx, input, "", &output, c.Target, c.Args.Width, c.Args.Height, strconv.Itoa(c.Args.FPS))
 		return output.Bytes(), nil, nil, err
 	case "webm", "webp":
-		tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("mautrix-whatsapp-lottieconverter-%s.%s", random.String(10), c.Target))
-		defer func() {
-			_ = os.Remove(tmpFile)
-		}()
+		tmpDir, cleanupTemp, err := ffmpeg.CreateTempDirFunc(ctx, "whatsapp-lottieconvert")
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to create temp dir: %w", err)
+		}
+		defer cleanupTemp()
+		tmpFile := filepath.Join(tmpDir, "sticker."+c.Target)
 		thumbnailData, err := lottie.FFmpegConvert(ctx, input, tmpFile, c.Args.Width, c.Args.Height, c.Args.FPS)
 		if err != nil {
 			return nil, nil, nil, err
@@ -393,11 +425,15 @@ func extractWebPStickerMetadata(data []byte) (*StickerMetadata, error) {
 const maxAnimatedStickerSize = 500 * 1024
 const maxAnimatedStickerDuration = 10 * time.Second
 
-func validateWebPStickerLimits(data []byte) error {
-	if len(data) > maxAnimatedStickerSize {
-		return fmt.Errorf("%w: converted sticker is %.1f KiB, maximum is 500 KiB", bridgev2.ErrMediaTooLarge, float64(len(data))/1024)
+func validateWebPStickerLimits(file *os.File) error {
+	stat, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat converted sticker: %w", err)
 	}
-	form, chunks, err := riff.NewReader(bytes.NewReader(data))
+	if stat.Size() > maxAnimatedStickerSize {
+		return fmt.Errorf("%w: converted sticker is %.1f KiB, maximum is 500 KiB", bridgev2.ErrMediaTooLarge, float64(stat.Size())/1024)
+	}
+	form, chunks, err := riff.NewReader(io.NewSectionReader(file, 0, stat.Size()))
 	if err != nil {
 		return fmt.Errorf("failed to read converted sticker: %w", err)
 	} else if string(form[:]) != "WEBP" {

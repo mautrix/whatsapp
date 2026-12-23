@@ -13,6 +13,7 @@ import (
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -38,7 +39,7 @@ func (wa *WhatsAppClient) getChatInfo(ctx context.Context, portalJID types.JID, 
 	case types.DefaultUserServer, types.HiddenUserServer, types.BotServer:
 		wrapped = wa.wrapDMInfo(ctx, portalJID)
 		if portalJID == types.MuseJID {
-			go wa.requestMuseProfile(ctx)
+			go wa.requestMuseProfile(context.WithoutCancel(ctx))
 		}
 	case types.BroadcastServer:
 		if portalJID == types.StatusBroadcastJID {
@@ -134,6 +135,7 @@ func (wa *WhatsAppClient) applyChatSettings(ctx context.Context, chatID types.JI
 		info.UserLocal.Tag = ptr.Ptr(wa.Main.Config.PinnedTag)
 	} else if chat.Archived {
 		info.UserLocal.Tag = ptr.Ptr(wa.Main.Config.ArchiveTag)
+		info.UserLocal.DoneOnCreate = true
 	}
 }
 
@@ -149,6 +151,7 @@ func (wa *WhatsAppClient) applyHistoryInfo(info *bridgev2.ChatInfo, conv *wadb.C
 		info.UserLocal.Tag = ptr.Ptr(wa.Main.Config.PinnedTag)
 	} else if ptr.Val(conv.Archived) {
 		info.UserLocal.Tag = ptr.Ptr(wa.Main.Config.ArchiveTag)
+		info.UserLocal.DoneOnCreate = true
 	}
 	if info.Disappear == nil && ptr.Val(conv.EphemeralExpiration) > 0 {
 		info.Disappear = &database.DisappearingSetting{
@@ -244,6 +247,8 @@ const (
 	defaultPL    = 0
 )
 
+const maxAllMentionMembers = 32
+
 func setDefaultSubGroupFlag(isCommunityAnnouncementGroup bool) bridgev2.ExtraUpdater[*bridgev2.Portal] {
 	return func(_ context.Context, portal *bridgev2.Portal) bool {
 		meta := portal.Metadata.(*waid.PortalMetadata)
@@ -288,6 +293,10 @@ func (wa *WhatsAppClient) wrapGroupInfo(ctx context.Context, info *types.GroupIn
 	if info.IsLocked {
 		metaChangePL = adminPL
 	}
+	roomMentionPL := defaultPL
+	if max(len(info.Participants), info.ParticipantCount) > maxAllMentionMembers {
+		roomMentionPL = adminPL
+	}
 	extraUpdater := bridgev2.MergeExtraUpdaters(
 		wa.makePortalAvatarFetcher("", types.EmptyJID, time.Time{}),
 		setDefaultSubGroupFlag(info.IsDefaultSubGroup && info.IsAnnounce),
@@ -306,6 +315,7 @@ func (wa *WhatsAppClient) wrapGroupInfo(ctx context.Context, info *types.GroupIn
 				EventsDefault: &sendEventPL,
 				StateDefault:  ptr.Ptr(nobodyPL),
 				Ban:           ptr.Ptr(nobodyPL),
+				RoomMention:   &roomMentionPL,
 				// TODO allow invites if bridge config says to allow them, or maybe if relay mode is enabled?
 				Events: map[event.Type]int{
 					event.StateRoomName:                metaChangePL,
@@ -436,24 +446,28 @@ func (wa *WhatsAppClient) wrapGroupInfoChange(ctx context.Context, evt *events.G
 		if memberChanges == nil {
 			memberChanges = &bridgev2.ChatMemberList{}
 		}
-		memberChanges.PowerLevels = &bridgev2.PowerLevelOverrides{}
+		memberChanges.PowerLevels = &bridgev2.PowerLevelOverrides{
+			Events: make(map[event.Type]int),
+		}
 		if evt.Announce != nil {
 			if evt.Announce.IsAnnounce {
 				memberChanges.PowerLevels.EventsDefault = ptr.Ptr(adminPL)
 			} else {
 				memberChanges.PowerLevels.EventsDefault = ptr.Ptr(defaultPL)
 			}
+			memberChanges.PowerLevels.Events[event.EventEncrypted] = defaultPL
+			memberChanges.PowerLevels.Events[event.EventReaction] = defaultPL
+			memberChanges.PowerLevels.Events[event.EventRedaction] = defaultPL
+			memberChanges.PowerLevels.Events[event.EventUnstablePollResponse] = defaultPL
 		}
 		if evt.Locked != nil {
 			metaChangePL := defaultPL
 			if evt.Locked.IsLocked {
 				metaChangePL = adminPL
 			}
-			memberChanges.PowerLevels.Events = map[event.Type]int{
-				event.StateRoomName:   metaChangePL,
-				event.StateRoomAvatar: metaChangePL,
-				event.StateTopic:      metaChangePL,
-			}
+			memberChanges.PowerLevels.Events[event.StateRoomName] = metaChangePL
+			memberChanges.PowerLevels.Events[event.StateRoomAvatar] = metaChangePL
+			memberChanges.PowerLevels.Events[event.StateTopic] = metaChangePL
 		}
 	}
 	return &bridgev2.ChatInfoChange{
@@ -606,4 +620,49 @@ func (wa *WhatsAppClient) isUserBlocked(ctx context.Context, jid types.JID) (*bo
 		return nil, nil
 	}
 	return new(blocklist.IsBlocked(jid)), nil
+}
+
+var _ bridgev2.MatrixSendErrorHandlingNetworkAPI = (*WhatsAppClient)(nil)
+
+func (wa *WhatsAppClient) HandleMatrixSendError(ctx context.Context, sendErr *bridgev2.MatrixSendError) bool {
+	if !errors.Is(sendErr.Err, mautrix.MForbidden) || sendErr.Portal.MXID == "" {
+		return false
+	}
+	portalJID, err := waid.ParsePortalID(sendErr.Portal.ID)
+	if err != nil || portalJID.Server != types.GroupServer {
+		return false
+	}
+	if wa.Client == nil || !wa.Client.IsConnected() {
+		return false
+	}
+	log := zerolog.Ctx(ctx)
+	pl, err := wa.Main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
+	if err != nil {
+		log.Err(err).Msg("Failed to get power levels to check forbidden send")
+		return false
+	}
+	requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted))
+	if pl.GetUserLevel(sendErr.Intent.GetMXID()) >= requiredLevel {
+		return false
+	}
+	if prev, ok := wa.forbiddenResyncChecks.Get(portalJID); ok && time.Since(prev) < time.Hour {
+		return false
+	}
+	wa.forbiddenResyncChecks.Set(portalJID, time.Now())
+	info, err := wa.Client.GetGroupInfo(ctx, portalJID)
+	if err != nil {
+		log.Err(err).Msg("Failed to get group info after forbidden send")
+		return false
+	}
+	wrapped := wa.wrapGroupInfo(ctx, info)
+	log.Debug().Int("required_level", requiredLevel).Msg("Updating group power levels after homeserver rejected event")
+	sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
+		Members: wrapped.Members,
+	}, wa.UserLogin, nil, time.Time{})
+	pl, err = wa.Main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
+	if err != nil || pl.GetUserLevel(sendErr.Intent.GetMXID()) < max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted)) {
+		return false
+	}
+	wa.forbiddenResyncChecks.Delete(portalJID)
+	return true
 }

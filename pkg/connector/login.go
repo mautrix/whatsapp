@@ -13,11 +13,13 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exsync"
 	"go.mau.fi/util/jsontime"
+	"go.mau.fi/util/l10n"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/status"
@@ -26,11 +28,12 @@ import (
 )
 
 const (
-	LoginStepIDQR          = "fi.mau.whatsapp.login.qr"
-	LoginStepIDPhoneNumber = "fi.mau.whatsapp.login.phone"
-	LoginStepIDCode        = "fi.mau.whatsapp.login.code"
-	LoginStepIDPasskey     = "fi.mau.whatsapp.login.passkey"
-	LoginStepIDComplete    = "fi.mau.whatsapp.login.complete"
+	LoginStepIDQR             = "fi.mau.whatsapp.login.qr"
+	LoginStepIDPhoneNumber    = "fi.mau.whatsapp.login.phone"
+	LoginStepIDCode           = "fi.mau.whatsapp.login.code"
+	LoginStepIDPasskey        = "fi.mau.whatsapp.login.passkey"
+	LoginStepIDPasskeyConfirm = "fi.mau.whatsapp.login.passkey_confirm"
+	LoginStepIDComplete       = "fi.mau.whatsapp.login.complete"
 
 	LoginFlowIDQR    = "qr"
 	LoginFlowIDPhone = "phone"
@@ -38,51 +41,54 @@ const (
 
 func (wa *WhatsAppConnector) GetLoginFlows() []bridgev2.LoginFlow {
 	return []bridgev2.LoginFlow{{
-		Name:        "QR",
-		Description: "Scan a QR code to pair the bridge to your WhatsApp account",
+		Name:        msgFlowQRName.Message(),
+		Description: msgFlowQRDescription.Message(),
 		ID:          LoginFlowIDQR,
 	}, {
-		Name:        "Pairing code",
-		Description: "Input your phone number to get a pairing code, to pair the bridge to your WhatsApp account",
+		Name:        msgFlowPhoneName.Message(),
+		Description: msgFlowPhoneDescription.Message(),
 		ID:          LoginFlowIDPhone,
 	}}
 }
 
 var (
 	ErrLoginClientOutdated = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.CLIENT_OUTDATED",
-		Err:        "Got client outdated error while waiting for QRs. The bridge must be updated to continue.",
-		StatusCode: http.StatusInternalServerError,
+		ErrCode:        "FI.MAU.WHATSAPP.CLIENT_OUTDATED",
+		Err:            "Got client outdated error while waiting for QRs. The bridge must be updated to continue.",
+		StatusCode:     http.StatusInternalServerError,
+		LoginErrorKind: mautrix.LoginErrorKindInternal,
 	}
 	ErrLoginMultideviceNotEnabled = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.MULTIDEVICE_NOT_ENABLED",
-		Err:        "Please enable WhatsApp web multidevice and scan the QR code again.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.WHATSAPP.MULTIDEVICE_NOT_ENABLED",
+		Err:            "Please enable WhatsApp web multidevice and scan the QR code again.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserAccount,
 	}
-	ErrLoginTimeout = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.LOGIN_TIMEOUT",
-		Err:        "Entering code or scanning QR timed out. Please try again.",
-		StatusCode: http.StatusBadRequest,
-	}
+	ErrLoginTimeout         = bridgev2.ErrLoginTimedOut.WithMessage("Entering code or scanning QR timed out. Please try again.")
+	ErrPairingCodeExpired   = bridgev2.ErrLoginTimedOut.WithMessage("The pairing code expired. Please try again.")
+	ErrLoginDisconnected    = bridgev2.ErrLoginDisconnected.WithMessage("Connection to WhatsApp was interrupted while waiting for login. Please try again.")
 	ErrUnexpectedDisconnect = bridgev2.RespError{
 		ErrCode:    "FI.MAU.WHATSAPP.LOGIN_UNEXPECTED_EVENT",
 		Err:        "Unexpected event while waiting for login",
 		StatusCode: http.StatusInternalServerError,
 	}
 	ErrPhoneNumberTooShort = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.PHONE_NUMBER_TOO_SHORT",
-		Err:        "Phone number too short",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.WHATSAPP.PHONE_NUMBER_TOO_SHORT",
+		Err:            "Phone number too short",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrPhoneNumberIsNotInternational = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.PHONE_NUMBER_NOT_INTERNATIONAL",
-		Err:        "Phone number must be in international format",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.WHATSAPP.PHONE_NUMBER_NOT_INTERNATIONAL",
+		Err:            "Phone number must be in international format",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindUserInput,
 	}
 	ErrRateLimitedByWhatsApp = bridgev2.RespError{
-		ErrCode:    "FI.MAU.WHATSAPP.RATE_LIMITED",
-		Err:        "Rate limited by WhatsApp. Try again later.",
-		StatusCode: http.StatusBadRequest,
+		ErrCode:        "FI.MAU.WHATSAPP.RATE_LIMITED",
+		Err:            "Rate limited by WhatsApp. Try again later.",
+		StatusCode:     http.StatusBadRequest,
+		LoginErrorKind: mautrix.LoginErrorKindRemoteLimit,
 	}
 )
 
@@ -100,6 +106,7 @@ func (wa *WhatsAppConnector) CreateLogin(_ context.Context, user *bridgev2.User,
 		LoginComplete:       exsync.NewEvent(),
 		PasskeyRequest:      exsync.NewEvent(),
 		PasskeyConfirmation: exsync.NewEvent(),
+		CodeRefresh:         exsync.NewEvent(),
 		ADVRotate:           exsync.NewEvent(),
 		Received515:         exsync.NewEvent(),
 	}, nil
@@ -111,6 +118,7 @@ type WALogin struct {
 	Client    *whatsmeow.Client
 	Log       zerolog.Logger
 	PhoneCode bool
+	Phone     string
 	Timezone  string
 
 	QRs           []string
@@ -126,11 +134,16 @@ type WALogin struct {
 	PasskeyRequestData      *events.PairPasskeyRequest
 	PasskeyConfirmation     *exsync.Event
 	PasskeyConfirmationData *events.PairPasskeyConfirmation
+	PasskeyConfirmPending   bool
+
+	CodeRefresh       *exsync.Event
+	CodeRefreshManual bool
 
 	ADVRotate *exsync.Event
 
 	Closed         atomic.Bool
 	EventHandlerID uint32
+	ClientTunnel   bool
 }
 
 var (
@@ -164,6 +177,7 @@ func (wl *WALogin) StartWithParams(ctx context.Context, params bridgev2.LoginSta
 	}
 	if params.WebSocketHTTP != nil {
 		wl.Client.SetPreLoginHTTPClient(&http.Client{Transport: params.WebSocketHTTP})
+		wl.ClientTunnel = true
 	}
 
 	if wl.PhoneCode {
@@ -181,15 +195,16 @@ func (wl *WALogin) StartWithParams(ctx context.Context, params bridgev2.LoginSta
 			StepID: LoginStepIDPhoneNumber,
 			UserInputParams: &bridgev2.LoginUserInputParams{
 				Fields: []bridgev2.LoginInputDataField{{
-					Type:        bridgev2.LoginInputFieldTypePhoneNumber,
-					ID:          "phone_number",
-					Name:        "Phone number",
-					Description: "Your WhatsApp phone number in international format",
+					Type:           bridgev2.LoginInputFieldTypePhoneNumber,
+					ID:             "phone_number",
+					Name:           msgFieldPhoneName.Message(),
+					Description:    msgFieldPhoneDescription.Message(),
+					AutofillDomain: "whatsapp.com",
 				}},
 			},
 		}, nil
 	}
-	err := wl.Client.Connect()
+	err := wl.connect(ctx)
 	if err != nil {
 		wl.Log.Err(err).Msg("Failed to connect to WhatsApp for QR login")
 		return nil, wrapWhatsAppRespError(err)
@@ -206,7 +221,7 @@ func (wl *WALogin) StartWithParams(ctx context.Context, params bridgev2.LoginSta
 }
 
 func (wl *WALogin) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
-	err := wl.Client.Connect()
+	err := wl.connect(ctx)
 	if err != nil {
 		wl.Log.Err(err).Msg("Failed to connect to WhatsApp for phone code login")
 		return nil, wrapWhatsAppRespError(err)
@@ -218,9 +233,14 @@ func (wl *WALogin) SubmitUserInput(ctx context.Context, input map[string]string)
 		wl.Log.Warn().Err(err).Msg("Timed out waiting for connection")
 		return nil, fmt.Errorf("failed to wait for connection: %w", err)
 	}
+	wl.Phone = input["phone_number"]
+	return wl.pairPhone(ctx, true)
+}
+
+func (wl *WALogin) pairPhone(ctx context.Context, showPushNotification bool) (*bridgev2.LoginStep, error) {
 	pairCtx, cancelPair := context.WithTimeout(ctx, LoginPairPhoneWait)
 	defer cancelPair()
-	pairingCode, err := wl.Client.PairPhone(pairCtx, input["phone_number"], true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+	pairingCode, err := wl.Client.PairPhone(pairCtx, wl.Phone, showPushNotification, whatsmeow.PairClientChrome, "Chrome (Linux)")
 	if err != nil {
 		wl.Log.Err(err).Msg("Failed to request phone code login")
 		if errors.Is(err, whatsmeow.ErrPhoneNumberTooShort) {
@@ -236,7 +256,7 @@ func (wl *WALogin) SubmitUserInput(ctx context.Context, input map[string]string)
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeDisplayAndWait,
 		StepID:       LoginStepIDCode,
-		Instructions: "Input the pairing code in the WhatsApp mobile app to log in",
+		Instructions: msgStepCodeInstructions.Message(),
 		DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{
 			Type: bridgev2.LoginDisplayTypeCode,
 			Data: pairingCode,
@@ -244,11 +264,24 @@ func (wl *WALogin) SubmitUserInput(ctx context.Context, input map[string]string)
 	}, nil
 }
 
+func (wl *WALogin) connect(ctx context.Context) error {
+	err := wl.Client.Connect()
+	if err == nil || !wl.ClientTunnel {
+		return err
+	}
+	wl.Log.Warn().Err(err).Msg("Failed to connect through client WebSocket tunnel, retrying on the bridge's own connection")
+	wl.ClientTunnel = false
+	if proxyErr := wl.Main.updateProxy(ctx, wl.Client, true); proxyErr != nil {
+		return proxyErr
+	}
+	return wl.Client.Connect()
+}
+
 func makeQRStep(qr string) *bridgev2.LoginStep {
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeDisplayAndWait,
 		StepID:       LoginStepIDQR,
-		Instructions: "Scan the QR code with the WhatsApp mobile app to log in",
+		Instructions: msgStepQRInstructions.Message(),
 		DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{
 			Type: bridgev2.LoginDisplayTypeQR,
 			Data: qr,
@@ -303,6 +336,11 @@ func (wl *WALogin) handleEvent(rawEvt any) {
 		wl.PasskeyConfirmationData = evt
 		wl.PasskeyConfirmation.Set()
 		return
+	case *events.PairCodeRefresh:
+		wl.Log.Debug().Bool("force_manual_refresh", evt.ForceManualRefresh).Msg("Phone requested a new pairing code")
+		wl.CodeRefreshManual = evt.ForceManualRefresh
+		wl.CodeRefresh.Set()
+		return
 	case *events.PairPasskeyError:
 		wl.Log.Err(evt.Error).Msg("Got passkey error")
 		wl.LoginError = evt.Error
@@ -317,8 +355,18 @@ func (wl *WALogin) handleEvent(rawEvt any) {
 			StatusCode: http.StatusInternalServerError,
 		}
 	case *events.Disconnected:
-		wl.Log.Warn().Msg("Got disconnected event (login timed out)")
-		wl.LoginError = ErrLoginTimeout
+		if currentIndex, _ := wl.getQRIndex(); currentIndex >= 0 {
+			wl.Log.Warn().
+				Int("qr_index", currentIndex).
+				Stringer("since_first_qr", time.Since(wl.StartTime)).
+				Msg("Got disconnected event before QR codes ran out")
+			wl.LoginError = ErrLoginDisconnected
+		} else {
+			wl.Log.Warn().
+				Stringer("since_first_qr", time.Since(wl.StartTime)).
+				Msg("Got disconnected event (login timed out)")
+			wl.LoginError = ErrLoginTimeout
+		}
 	case *events.Connected, *events.ConnectFailure, *events.LoggedOut, *events.TemporaryBan:
 		wl.Log.Warn().Any("event_data", evt).Type("event_type", evt).Msg("Got unexpected disconnect event")
 		wl.LoginError = ErrUnexpectedDisconnect
@@ -333,13 +381,36 @@ func (wl *WALogin) handleEvent(rawEvt any) {
 }
 
 func (wl *WALogin) Wait(ctx context.Context) (*bridgev2.LoginStep, error) {
-	if wl.PhoneCode {
+	if wl.PasskeyConfirmPending {
+		wl.PasskeyConfirmPending = false
+		select {
+		case <-wl.LoginComplete.GetChan():
+		default:
+			if err := wl.sendPasskeyConfirmation(ctx); err != nil {
+				return nil, err
+			}
+		}
+		return wl.waitPasskeyLoginComplete(ctx)
+	} else if wl.PhoneCode {
 		select {
 		case <-ctx.Done():
 			wl.Cancel()
 			return nil, ctx.Err()
 		case <-wl.PasskeyRequest.GetChan():
 			return wl.makePasskeyStep()
+		case <-wl.CodeRefresh.GetChan():
+			wl.CodeRefresh.Clear()
+			if wl.LoginComplete.IsSet() {
+				break
+			} else if wl.CodeRefreshManual {
+				wl.Cancel()
+				return nil, ErrPairingCodeExpired
+			}
+			step, err := wl.pairPhone(ctx, false)
+			if err != nil {
+				wl.Cancel()
+			}
+			return step, err
 		case <-wl.LoginComplete.GetChan():
 			// continue
 		}
@@ -439,7 +510,7 @@ func (wl *WALogin) onLoginComplete(ctx context.Context) (*bridgev2.LoginStep, er
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeComplete,
 		StepID:       LoginStepIDComplete,
-		Instructions: fmt.Sprintf("Successfully logged in as %s", ul.RemoteName),
+		Instructions: msgStepCompleteInstructions.Render(l10n.Params{"phone": ul.RemoteName}),
 		CompleteParams: &bridgev2.LoginCompleteParams{
 			UserLoginID: ul.ID,
 			UserLogin:   ul,
@@ -483,21 +554,36 @@ func (wl *WALogin) SubmitWebAuthnResponse(ctx context.Context, rawResp json.RawM
 		return nil, ctx.Err()
 	case <-wl.PasskeyConfirmation.GetChan():
 		if !wl.PasskeyConfirmationData.SkipHandoffUX {
-			wl.Cancel()
-			return nil, bridgev2.RespError{
-				ErrCode:    "FI.MAU.WHATSAPP.NOT_IMPLEMENTED",
-				Err:        "Displaying WebAuthn pairing confirmation codes is not yet implemented",
-				StatusCode: http.StatusBadRequest,
-			}
+			wl.PasskeyConfirmPending = true
+			return &bridgev2.LoginStep{
+				Type:         bridgev2.LoginStepTypeDisplayAndWait,
+				StepID:       LoginStepIDPasskeyConfirm,
+				Instructions: msgStepPasskeyConfirmInstructions.Message(),
+				DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{
+					Type: bridgev2.LoginDisplayTypeCode,
+					Data: wl.PasskeyConfirmationData.Code,
+				},
+			}, nil
 		}
-		err = wl.Client.SendPasskeyConfirmation(ctx)
-		if err != nil {
-			wl.Log.Err(err).Msg("Failed to send WebAuthn confirmation")
-			wl.Cancel()
-			return nil, wrapWhatsAppRespError(err)
+		if err = wl.sendPasskeyConfirmation(ctx); err != nil {
+			return nil, err
 		}
 	case <-wl.LoginComplete.GetChan():
 	}
+	return wl.waitPasskeyLoginComplete(ctx)
+}
+
+func (wl *WALogin) sendPasskeyConfirmation(ctx context.Context) error {
+	err := wl.Client.SendPasskeyConfirmation(ctx)
+	if err != nil {
+		wl.Log.Err(err).Msg("Failed to send WebAuthn confirmation")
+		wl.Cancel()
+		return wrapWhatsAppRespError(err)
+	}
+	return nil
+}
+
+func (wl *WALogin) waitPasskeyLoginComplete(ctx context.Context) (*bridgev2.LoginStep, error) {
 	select {
 	case <-ctx.Done():
 		wl.Cancel()

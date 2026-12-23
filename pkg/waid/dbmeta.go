@@ -93,14 +93,15 @@ type GroupInviteMeta struct {
 }
 
 type MessageMetadata struct {
-	SenderDeviceID   uint16            `json:"sender_device_id,omitzero"`
-	Error            MessageErrorType  `json:"error,omitempty"`
-	BroadcastListJID *types.JID        `json:"broadcast_list_jid,omitempty"`
-	GroupInvite      *GroupInviteMeta  `json:"group_invite,omitempty"`
-	FailedMediaMeta  json.RawMessage   `json:"media_meta,omitempty"`
-	DirectMediaMeta  json.RawMessage   `json:"direct_media_meta,omitempty"`
-	IsMatrixPoll     bool              `json:"is_matrix_poll,omitzero"`
-	Edits            []types.MessageID `json:"edits,omitempty"`
+	SenderDeviceID    uint16            `json:"sender_device_id,omitzero"`
+	Error             MessageErrorType  `json:"error,omitempty"`
+	BroadcastListJID  *types.JID        `json:"broadcast_list_jid,omitempty"`
+	GroupInvite       *GroupInviteMeta  `json:"group_invite,omitempty"`
+	FailedMediaMeta   json.RawMessage   `json:"media_meta,omitempty"`
+	DirectMediaMeta   json.RawMessage   `json:"direct_media_meta,omitempty"`
+	IsMatrixPoll      bool              `json:"is_matrix_poll,omitzero"`
+	Edits             []types.MessageID `json:"edits,omitempty"`
+	FromHistoryBundle bool              `json:"from_history_bundle,omitzero"`
 }
 
 func (mm *MessageMetadata) CopyFrom(other any) {

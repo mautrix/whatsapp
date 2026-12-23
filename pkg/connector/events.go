@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/ptr"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waMmsRetry"
@@ -184,20 +185,15 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 	}
 	var editedMsg *waE2E.Message
 	var previouslyConvertedPart *bridgev2.ConvertedMessagePart
-	targetMessage := evt.GetTargetMessage()
-	cacheMessage := targetMessage
+	targetMessage := existing[0].ID
 	if evt.isUndecryptableUpsertSubEvent {
+		if existing[0].Metadata.(*waid.MessageMetadata).Error != waid.MsgErrDecryptionFailed {
+			return nil, fmt.Errorf("%w: target message is not undecryptable", bridgev2.ErrIgnoringRemoteEvent)
+		}
 		// TODO db metadata needs to be updated in this case to remove the error
 		editedMsg = evt.Message
-		cacheMessage = evt.GetID()
 	} else {
-		editedMsg = evt.Message.GetProtocolMessage().GetEditedMessage()
-		if editedMsg.GetLottieStickerMessage().GetMessage() != nil {
-			editedMsg = editedMsg.GetLottieStickerMessage().GetMessage()
-		}
-		if editedMsg.GetDocumentWithCaptionMessage().GetMessage() != nil {
-			editedMsg = editedMsg.GetDocumentWithCaptionMessage().GetMessage()
-		}
+		editedMsg = events.UnwrapMessage(evt.Message.GetProtocolMessage().GetEditedMessage())
 		meta := existing[0].Metadata.(*waid.MessageMetadata)
 		if slices.Contains(meta.Edits, evt.Info.ID) {
 			return nil, fmt.Errorf("%w: edit already handled", bridgev2.ErrIgnoringRemoteEvent)
@@ -211,7 +207,11 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 			} else if editedEvent != nil && editedEvent.Content.AsMessage().MsgType != "" {
 				zerolog.Ctx(ctx).Debug().Msg("Fetched existing edit from server for caption edit")
 				copiedExtra := make(map[string]any)
-				for _, key := range []string{"info", msgconv.FailedMediaField} {
+				for _, key := range []string{
+					msgconv.FailedMediaField,
+					"page.codeberg.everypizza.msc4193.spoiler",
+					"town.robin.msc3725.content_warning",
+				} {
 					val, ok := editedEvent.Content.Raw[key]
 					if ok {
 						copiedExtra[key] = val
@@ -230,17 +230,36 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		}
 	}
 
-	ctx = context.WithValue(ctx, msgconv.ContextKeyEditTargetID, evt.Message.GetProtocolMessage().GetKey().GetID())
+	info := evt.Info
+	editTargetID := evt.Message.GetProtocolMessage().GetKey().GetID()
+	if parsedTarget, err := waid.ParseMessageID(existing[0].ID); err == nil && evt.isUndecryptableUpsertSubEvent {
+		info.Chat = parsedTarget.Chat
+		info.Sender = parsedTarget.Sender
+		info.Sender.Device = evt.Info.Sender.Device
+		info.SenderAlt = types.EmptyJID
+		editTargetID = parsedTarget.ID
+	}
+	ctx = context.WithValue(ctx, msgconv.ContextKeyEditTargetID, editTargetID)
 	cm := evt.wa.Main.MsgConv.ToMatrix(
-		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &evt.Info, evt.isViewOnce(), false, previouslyConvertedPart,
+		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &info, evt.isViewOnce(), false, previouslyConvertedPart,
 	)
 	evt.addMuseProfile(portal, cm)
+	if !evt.isUndecryptableUpsertSubEvent && existing[0].Metadata.(*waid.MessageMetadata).FromHistoryBundle {
+		err := evt.wa.addHistoryBundleProfile(ctx, evt.MessageInfoWrapper.GetSender().Sender, cm)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if evt.isUndecryptableUpsertSubEvent && len(cm.Parts) > 0 && cm.Parts[0].Type == event.EventSticker {
+		cm.Parts[0].Type = event.EventMessage
+		cm.Parts[0].Content.MsgType = event.MsgImage
+	}
 	if evt.isUndecryptableUpsertSubEvent && isFailedMedia(cm) {
 		evt.postHandle = func() {
-			evt.wa.processFailedMedia(ctx, portal.PortalKey, evt.GetID(), cm, false)
+			evt.wa.processFailedMedia(ctx, portal.PortalKey, targetMessage, cm, false)
 		}
-	} else if len(cm.Parts) > 0 && cacheMessage != "" {
-		evt.wa.Main.AddMediaEditCache(portal, cacheMessage, cm.Parts[0])
+	} else if len(cm.Parts) > 0 && targetMessage != "" {
+		evt.wa.Main.AddMediaEditCache(portal, targetMessage, cm.Parts[0])
 	}
 	editPart := cm.Parts[0].ToEditPart(existing[0])
 	if evt.isUndecryptableUpsertSubEvent || evt.dontRenderEdited {
@@ -249,9 +268,43 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		}
 		editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
 	}
-	return &bridgev2.ConvertedEdit{
+	edit := &bridgev2.ConvertedEdit{
 		ModifiedParts: []*bridgev2.ConvertedEditPart{editPart},
-	}, nil
+	}
+	if len(cm.Parts) > len(existing) {
+		edit.AddedParts = &bridgev2.ConvertedMessage{
+			Parts:     cm.Parts[len(existing):],
+			Disappear: cm.Disappear,
+		}
+	}
+	return edit, nil
+}
+
+func (evt *WAMessageEvent) GetSender() bridgev2.EventSender {
+	sender := evt.MessageInfoWrapper.GetSender()
+	if (evt.parsedMessageType == "edit" || evt.parsedMessageType == "revoke") && evt.isOwnHistoryBundleMessage() {
+		if evt.parsedMessageType == "edit" {
+			sender.ForceEditOrigSender = true
+		} else {
+			sender = bridgev2.EventSender{}
+		}
+	}
+	return sender
+}
+
+func (evt *WAMessageEvent) isOwnHistoryBundleMessage() bool {
+	target := evt.GetTargetMessage()
+	parsed, err := waid.ParseMessageID(target)
+	if err != nil || (parsed.Sender.ToNonAD() != evt.Info.Sender.ToNonAD() && parsed.Sender.ToNonAD() != evt.Info.SenderAlt.ToNonAD()) {
+		return false
+	}
+	ctx := evt.wa.Main.Bridge.BackgroundCtx
+	msg, err := evt.wa.Main.Bridge.DB.Message.GetFirstPartByID(ctx, evt.wa.makeWAPortalKey(evt.Info.Chat).Receiver, target)
+	if err != nil || msg == nil {
+		return false
+	}
+	meta, ok := msg.Metadata.(*waid.MessageMetadata)
+	return ok && meta.FromHistoryBundle
 }
 
 func (evt *WAMessageEvent) GetTargetMessage() networkid.MessageID {
@@ -397,11 +450,22 @@ func (evt *WAUndecryptableMessage) GetType() bridgev2.RemoteEventType {
 const UndecryptableMessageNotice = "Decrypting message from WhatsApp failed, waiting for sender to re-send... " +
 	"([learn more](https://faq.whatsapp.com/general/security-and-privacy/seeing-waiting-for-this-message-this-may-take-a-while))"
 
+const RestrictedChatMessageNotice = "This message is in a restricted chat, which WhatsApp only shows on your phone. " +
+	"([learn more](https://faq.whatsapp.com/715385484388016))"
+
+const MuseUndecryptableMessageNotice = "This Meta AI message can only be viewed in WhatsApp on your phone."
+
 var undecryptableMessageContent event.MessageEventContent
+var restrictedChatMessageContent event.MessageEventContent
+var museUndecryptableMessageContent event.MessageEventContent
 
 func init() {
 	undecryptableMessageContent = format.RenderMarkdown(UndecryptableMessageNotice, true, false)
 	undecryptableMessageContent.MsgType = event.MsgNotice
+	restrictedChatMessageContent = format.RenderMarkdown(RestrictedChatMessageNotice, true, false)
+	restrictedChatMessageContent.MsgType = event.MsgNotice
+	museUndecryptableMessageContent = format.RenderMarkdown(MuseUndecryptableMessageNotice, true, false)
+	museUndecryptableMessageContent.MsgType = event.MsgNotice
 }
 
 func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI) (*bridgev2.ConvertedMessage, error) {
@@ -414,7 +478,8 @@ func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *b
 		extra["fi.mau.whatsapp.source_broadcast_list"] = evt.Info.Chat.String()
 	}
 	content := &undecryptableMessageContent
-	if evt.Type == events.UnavailableTypeViewOnce {
+	switch evt.Type {
+	case events.UnavailableTypeViewOnce:
 		body := "You received a view once message. For added privacy, you can only open it on the WhatsApp app."
 		if evt.Info.IsFromMe {
 			body = "You sent a view once message from another device."
@@ -423,7 +488,15 @@ func (evt *WAUndecryptableMessage) ConvertMessage(ctx context.Context, portal *b
 			MsgType: event.MsgNotice,
 			Body:    body,
 		}
+	case events.UnavailableTypeSenderDrop:
+		content = &restrictedChatMessageContent
+	case "":
+		if isUnreadableMuseMessage(&evt.Info) {
+			content = &museUndecryptableMessageContent
+		}
 	}
+	content = ptr.Clone(content)
+	content.Mentions = &event.Mentions{}
 	// TODO thread root for comments
 	return &bridgev2.ConvertedMessage{
 		Parts: []*bridgev2.ConvertedMessagePart{{

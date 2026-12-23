@@ -81,38 +81,35 @@ func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Contex
 	}
 }
 
+const maxRichResponseSpacing = 4
+const maxRichMarkdownGrowth = 64 * 1024
+
 var mdRender = goldmark.New(format.HTMLOptions, goldmark.WithExtensions(extension.Strikethrough, extension.Table, mdext.EscapeHTML, mdext.ShortEmphasis, mdext.Math))
 
 func (mc *MessageConverter) convertRichMarkdownText(ctx context.Context, text *richresponse.GenAIMarkdownTextUXPrimitive, buf *strings.Builder) error {
+	replacements := make([]string, 0, len(text.InlineEntities)*2)
+	growth := 0
 	for _, ent := range text.InlineEntities {
+		placeholder := fmt.Sprintf("{{%s}}", ent.Key)
+		var value string
 		switch meta := ent.Metadata.(type) {
 		//case *richresponse.GenAISearchCitationItem:
 		case *richresponse.GenAIInlineLinkItem:
-			text.Text = strings.ReplaceAll(
-				text.Text,
-				fmt.Sprintf("{{%s}}", ent.Key),
-				fmt.Sprintf("[%s](%s)", meta.DisplayName, meta.URL),
-			)
+			value = fmt.Sprintf("[%s](%s)", meta.DisplayName, meta.URL)
 		case *richresponse.GenAIDeepLinkItem:
-			text.Text = strings.ReplaceAll(
-				text.Text,
-				fmt.Sprintf("{{%s}}", ent.Key),
-				meta.Text,
-			)
+			value = meta.Text
 		case *richresponse.GenAILatexItem:
-			text.Text = strings.ReplaceAll(
-				text.Text,
-				fmt.Sprintf("{{%s}}", ent.Key),
-				fmt.Sprintf(`<span data-mx-maths="%[1]s"><code>%[1]s</code></span>`, html.EscapeString(meta.LatexExpression)),
-			)
+			value = fmt.Sprintf(`<span data-mx-maths="%[1]s"><code>%[1]s</code></span>`, html.EscapeString(meta.LatexExpression))
 		default:
-			text.Text = strings.ReplaceAll(
-				text.Text,
-				fmt.Sprintf("{{%s}}", ent.Key),
-				ent.Key,
-			)
+			value = ent.Key
 		}
+		growth += strings.Count(text.Text, placeholder) * len(value)
+		replacements = append(replacements, placeholder, value)
 	}
+	if growth > maxRichMarkdownGrowth {
+		return fmt.Errorf("rich response inline entities expand the text too much (%d bytes)", growth)
+	}
+	text.Text = strings.NewReplacer(replacements...).Replace(text.Text)
 	return mdRender.Convert([]byte(text.Text), buf)
 }
 
@@ -133,6 +130,9 @@ func (mc *MessageConverter) convertRichResponsePrimitive(ctx context.Context, pr
 	case *richresponse.GenATableUXPrimitive:
 		buf.WriteString("<table>")
 		for _, row := range p.Rows {
+			if row == nil {
+				continue
+			}
 			buf.WriteString("<tr>")
 			cellType := "td"
 			if row.IsHeader {
@@ -178,7 +178,7 @@ func (mc *MessageConverter) convertRichResponsePrimitive(ctx context.Context, pr
 		if p.Spacing <= 1 {
 			buf.WriteString("<hr>")
 		} else {
-			for range p.Spacing {
+			for range min(p.Spacing, maxRichResponseSpacing) {
 				buf.WriteString("<br>")
 			}
 		}
