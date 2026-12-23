@@ -547,6 +547,9 @@ func (wa *WhatsAppClient) handleWAReceipt(ctx context.Context, evt *events.Recei
 	case types.ReceiptTypeRead, types.ReceiptTypeReadSelf:
 		evtType = bridgev2.RemoteEventReadReceipt
 	case types.ReceiptTypeDelivered:
+		if evt.IsGroup {
+			return true
+		}
 		evtType = bridgev2.RemoteEventDeliveryReceipt
 	case types.ReceiptTypeSender:
 		fallthrough
