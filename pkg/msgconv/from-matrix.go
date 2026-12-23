@@ -323,6 +323,7 @@ func (mc *MessageConverter) constructMediaMessage(
 				FileLength:    proto.Uint64(uploaded.FileLength),
 				URL:           proto.String(uploaded.URL),
 				IsLottie:      proto.Bool(mime == "application/was"),
+				IsAnimated:    proto.Bool(content.Info.MauGIF),
 			},
 		}
 	case event.MsgAudio:
@@ -650,6 +651,22 @@ func convertToWebP(file *os.File) (int, error) {
 	return size, nil
 }
 
+func convertGIFToWebP(ctx context.Context, file *os.File) (*os.File, error) {
+	path, err := ffmpeg.ConvertPath(ctx, file.Name(), ".webp", []string{"-f", "gif"}, []string{
+		"-c:v", "libwebp_anim", "-loop", "0",
+		"-filter:v", "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
+	}, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w (gif to webp): %w", bridgev2.ErrMediaConvertFailed, err)
+	}
+	converted, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		_ = os.Remove(path)
+		return nil, fmt.Errorf("failed to open converted sticker: %w", err)
+	}
+	return converted, nil
+}
+
 func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string, error) {
 	trimmedMime := exmime.Trim(mime)
 	isAllowedType := trimmedMime == "video/mp4" || trimmedMime == "video/3gpp"
@@ -759,7 +776,7 @@ func (mc *MessageConverter) reuploadFileToWhatsApp(
 			}
 			mime = http.DetectContentType(header)
 		}
-		if mime == "image/gif" {
+		if mime == "image/gif" && content.MsgType != event.MessageType(event.EventSticker.Type) {
 			content.MsgType = event.MsgVideo
 		}
 
@@ -769,7 +786,23 @@ func (mc *MessageConverter) reuploadFileToWhatsApp(
 		case event.MessageType(event.EventSticker.Type):
 			isSticker = true
 			mediaType = whatsmeow.MediaImage
-			if mime == "video/lottie+json" {
+			if mime == "image/gif" {
+				converted, err := convertGIFToWebP(ctx, file)
+				if err != nil {
+					return err
+				}
+				defer os.Remove(converted.Name())
+				defer converted.Close()
+				if err = validateWebPStickerLimits(converted); err != nil {
+					return err
+				}
+				file = converted
+				// https://github.com/WhatsApp/stickers/blob/main/Android/README.md
+				content.Info.Width = 512
+				content.Info.Height = 512
+				content.Info.MauGIF = true
+				mime = "image/webp"
+			} else if mime == "video/lottie+json" {
 				// This likely won't work
 				err := PackAnimatedSticker(file)
 				if err != nil {
