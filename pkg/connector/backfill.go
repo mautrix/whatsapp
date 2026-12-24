@@ -301,9 +301,19 @@ func (wa *WhatsAppClient) getHistoryConversationLID(ctx context.Context, pn type
 func (wa *WhatsAppClient) getHistorySyncChatLIDs(ctx context.Context, evt *waHistorySync.HistorySync) map[types.JID]types.JID {
 	var pns []types.JID
 	var convs []*waHistorySync.Conversation
+	accountLIDPNs := make(map[types.JID]map[string]struct{})
 	for _, conv := range evt.GetConversations() {
 		jid, err := types.ParseJID(conv.GetID())
-		if err == nil && jid.Server == types.DefaultUserServer && jid != types.PSAJID && jid != types.MetaAIJID {
+		if err != nil {
+			continue
+		}
+		if accountLID := parseHistoryLID(conv.GetAccountLid()); !accountLID.IsEmpty() {
+			if accountLIDPNs[accountLID] == nil {
+				accountLIDPNs[accountLID] = make(map[string]struct{})
+			}
+			accountLIDPNs[accountLID][jid.ToNonAD().String()] = struct{}{}
+		}
+		if jid.Server == types.DefaultUserServer && jid != types.PSAJID && jid != types.MetaAIJID {
 			pns = append(pns, jid)
 			convs = append(convs, conv)
 		}
@@ -319,16 +329,43 @@ func (wa *WhatsAppClient) getHistorySyncChatLIDs(ctx context.Context, evt *waHis
 	if pnToLID == nil {
 		pnToLID = make(map[types.JID]types.JID)
 	}
+	candidates := make(map[types.JID]types.JID)
+	candidateCounts := make(map[types.JID]int)
 	var unresolvedPNs []types.JID
 	for i, pn := range pns {
 		if _, ok := pnToLID[pn]; ok {
 			continue
 		}
-		if lid := wa.getHistoryConversationLID(ctx, pn, convs[i]); !lid.IsEmpty() {
-			pnToLID[pn] = lid
+		if _, ok := candidates[pn]; ok {
+			continue
+		}
+		lid := wa.getHistoryConversationLID(ctx, pn, convs[i])
+		if !lid.IsEmpty() && len(accountLIDPNs[lid]) > 1 && parseHistoryLID(convs[i].GetLidJID()).IsEmpty() {
+			zerolog.Ctx(ctx).Warn().
+				Stringer("lid", lid).
+				Stringer("pn", pn).
+				Int("chat_count", len(accountLIDPNs[lid])).
+				Msg("Ignoring repeated accountLid across multiple conversations in history sync")
+			lid = types.EmptyJID
+		}
+		if !lid.IsEmpty() {
+			candidates[pn] = lid
+			candidateCounts[lid]++
 		} else {
 			unresolvedPNs = append(unresolvedPNs, pn)
 		}
+	}
+	for pn, lid := range candidates {
+		if candidateCounts[lid] > 1 {
+			zerolog.Ctx(ctx).Warn().
+				Stringer("lid", lid).
+				Stringer("pn", pn).
+				Int("pn_count", candidateCounts[lid]).
+				Msg("Ignoring duplicate conversation LID across multiple phone numbers in history sync")
+			unresolvedPNs = append(unresolvedPNs, pn)
+			continue
+		}
+		pnToLID[pn] = lid
 	}
 	if len(unresolvedPNs) > 0 {
 		historyMap, err := wa.Main.DB.Conversation.GetHistoryChatJIDToLIDMap(ctx, wa.UserLogin.ID)
@@ -1182,13 +1219,11 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 		if portalJID == types.MetaAIJID {
 			portalJID = types.NewMetaAIJID
 		} else if portalJID.Server == types.DefaultUserServer {
-			var lid types.JID
-			var lookupErr error
-			if len(blob.GetConversations()) == 1 && wa.isAllowedHistoryLID(ctx, portalJID, requestedPortalJID, "on_demand_request") {
-				lid = requestedPortalJID
-			}
-			if lid.IsEmpty() {
-				lid, lookupErr = wa.GetStore().LIDs.GetLIDForPN(ctx, portalJID)
+			lid, lookupErr := wa.GetStore().LIDs.GetLIDForPN(ctx, portalJID)
+			if lookupErr == nil && lid.IsEmpty() {
+				if len(blob.GetConversations()) == 1 && wa.isAllowedHistoryLID(ctx, portalJID, requestedPortalJID, "on_demand_request") {
+					lid = requestedPortalJID
+				}
 			}
 			if lookupErr == nil && lid.IsEmpty() {
 				lid = wa.getHistoryConversationLID(ctx, portalJID, conv)
