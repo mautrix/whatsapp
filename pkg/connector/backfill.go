@@ -29,6 +29,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waGroupHistory"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -260,12 +261,29 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 	return
 }
 
+func historyConversationLID(conv *waHistorySync.Conversation) types.JID {
+	for _, raw := range []string{conv.GetLidJID(), conv.GetAccountLid()} {
+		if raw == "" {
+			continue
+		}
+		lid, err := types.ParseJID(raw)
+		if err == nil && lid.Server == types.HiddenUserServer {
+			return lid.ToNonAD()
+		}
+	}
+	return types.EmptyJID
+}
+
 func (wa *WhatsAppClient) getHistorySyncChatLIDs(ctx context.Context, evt *waHistorySync.HistorySync) map[types.JID]types.JID {
 	var pns []types.JID
+	convLIDs := make(map[types.JID]types.JID)
 	for _, conv := range evt.GetConversations() {
 		jid, err := types.ParseJID(conv.GetID())
 		if err == nil && jid.Server == types.DefaultUserServer && jid != types.PSAJID && jid != types.MetaAIJID {
 			pns = append(pns, jid)
+			if lid := historyConversationLID(conv); !lid.IsEmpty() {
+				convLIDs[jid] = lid
+			}
 		}
 	}
 	if len(pns) == 0 {
@@ -275,6 +293,24 @@ func (wa *WhatsAppClient) getHistorySyncChatLIDs(ctx context.Context, evt *waHis
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Int("pn_count", len(pns)).Msg("Failed to get LIDs for phone numbers in history sync")
 		return nil
+	}
+	if pnToLID == nil {
+		pnToLID = make(map[types.JID]types.JID, len(convLIDs))
+	}
+	var newMappings []store.LIDMapping
+	for pn, lid := range convLIDs {
+		if _, ok := pnToLID[pn]; !ok {
+			pnToLID[pn] = lid
+			newMappings = append(newMappings, store.LIDMapping{LID: lid, PN: pn})
+		}
+	}
+	if len(newMappings) > 0 {
+		err = wa.GetStore().LIDs.PutManyLIDMappings(ctx, newMappings)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Int("pair_count", len(newMappings)).Msg("Failed to store LID mappings from history sync conversations")
+		} else {
+			zerolog.Ctx(ctx).Debug().Int("pair_count", len(newMappings)).Msg("Stored LID mappings from history sync conversations")
+		}
 	}
 	return pnToLID
 }
@@ -357,7 +393,10 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 			jid = types.NewMetaAIJID
 		} else if jid.Server == types.DefaultUserServer && pnToLID != nil {
 			if lid, ok := pnToLID[jid]; !ok {
-				log.Warn().Stringer("pn", jid).Msg("No LID found for phone number in history sync")
+				log.Warn().
+					Stringer("pn", jid).
+					Bool("pnh_duplicate_lid_thread", conv.GetPnhDuplicateLidThread()).
+					Msg("No LID found for phone number in history sync")
 			} else {
 				log.Debug().
 					Stringer("lid", lid).
@@ -1104,6 +1143,16 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 			portalJID = types.NewMetaAIJID
 		} else if portalJID.Server == types.DefaultUserServer {
 			lid, err := wa.GetStore().LIDs.GetLIDForPN(ctx, portalJID)
+			if err == nil && lid.IsEmpty() {
+				lid = historyConversationLID(conv)
+				if !lid.IsEmpty() {
+					err = wa.GetStore().LIDs.PutLIDMapping(ctx, lid, portalJID)
+					if err != nil {
+						zerolog.Ctx(ctx).Err(err).Msg("Failed to store LID mapping from on-demand history sync conversation")
+						err = nil
+					}
+				}
+			}
 			if err != nil {
 				zerolog.Ctx(ctx).Err(err).Stringer("lid", portalJID).Msg("Failed to get LID for phone number in on-demand history sync")
 			} else if lid.IsEmpty() {
