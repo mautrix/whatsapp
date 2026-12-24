@@ -261,29 +261,41 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 	return
 }
 
-func historyConversationLID(conv *waHistorySync.Conversation) types.JID {
+func (wa *WhatsAppClient) getHistoryConversationLID(ctx context.Context, pn types.JID, conv *waHistorySync.Conversation) types.JID {
 	for _, raw := range []string{conv.GetLidJID(), conv.GetAccountLid()} {
 		if raw == "" {
 			continue
 		}
 		lid, err := types.ParseJID(raw)
-		if err == nil && lid.Server == types.HiddenUserServer {
-			return lid.ToNonAD()
+		if err != nil || lid.Server != types.HiddenUserServer {
+			continue
 		}
+		lid = lid.ToNonAD()
+		existingPN, err := wa.GetStore().LIDs.GetPNForLID(ctx, lid)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Stringer("lid", lid).Msg("Failed to check existing phone number for LID in history sync conversation")
+			return types.EmptyJID
+		} else if !existingPN.IsEmpty() && existingPN.User != pn.User {
+			zerolog.Ctx(ctx).Warn().
+				Stringer("lid", lid).
+				Stringer("pn", pn).
+				Stringer("existing_pn", existingPN).
+				Msg("Ignoring LID in history sync conversation that belongs to another phone number")
+			return types.EmptyJID
+		}
+		return lid
 	}
 	return types.EmptyJID
 }
 
 func (wa *WhatsAppClient) getHistorySyncChatLIDs(ctx context.Context, evt *waHistorySync.HistorySync) map[types.JID]types.JID {
 	var pns []types.JID
-	convLIDs := make(map[types.JID]types.JID)
+	var convs []*waHistorySync.Conversation
 	for _, conv := range evt.GetConversations() {
 		jid, err := types.ParseJID(conv.GetID())
 		if err == nil && jid.Server == types.DefaultUserServer && jid != types.PSAJID && jid != types.MetaAIJID {
 			pns = append(pns, jid)
-			if lid := historyConversationLID(conv); !lid.IsEmpty() {
-				convLIDs[jid] = lid
-			}
+			convs = append(convs, conv)
 		}
 	}
 	if len(pns) == 0 {
@@ -295,14 +307,24 @@ func (wa *WhatsAppClient) getHistorySyncChatLIDs(ctx context.Context, evt *waHis
 		return nil
 	}
 	if pnToLID == nil {
-		pnToLID = make(map[types.JID]types.JID, len(convLIDs))
+		pnToLID = make(map[types.JID]types.JID)
 	}
 	var newMappings []store.LIDMapping
-	for pn, lid := range convLIDs {
-		if _, ok := pnToLID[pn]; !ok {
-			pnToLID[pn] = lid
-			newMappings = append(newMappings, store.LIDMapping{LID: lid, PN: pn})
+	seenLIDs := make(map[types.JID]struct{})
+	for i, pn := range pns {
+		if _, ok := pnToLID[pn]; ok {
+			continue
 		}
+		lid := wa.getHistoryConversationLID(ctx, pn, convs[i])
+		if lid.IsEmpty() {
+			continue
+		} else if _, ok := seenLIDs[lid]; ok {
+			zerolog.Ctx(ctx).Warn().Stringer("lid", lid).Stringer("pn", pn).Msg("Ignoring duplicate LID in history sync conversations")
+			continue
+		}
+		seenLIDs[lid] = struct{}{}
+		pnToLID[pn] = lid
+		newMappings = append(newMappings, store.LIDMapping{LID: lid, PN: pn})
 	}
 	if len(newMappings) > 0 {
 		err = wa.GetStore().LIDs.PutManyLIDMappings(ctx, newMappings)
@@ -1144,7 +1166,7 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 		} else if portalJID.Server == types.DefaultUserServer {
 			lid, err := wa.GetStore().LIDs.GetLIDForPN(ctx, portalJID)
 			if err == nil && lid.IsEmpty() {
-				lid = historyConversationLID(conv)
+				lid = wa.getHistoryConversationLID(ctx, portalJID, conv)
 				if !lid.IsEmpty() {
 					err = wa.GetStore().LIDs.PutLIDMapping(ctx, lid, portalJID)
 					if err != nil {
