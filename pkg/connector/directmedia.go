@@ -30,7 +30,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/util/exsync"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/whatsmeow"
@@ -313,35 +312,61 @@ func (wa *WhatsAppConnector) makeDirectMediaResponse(
 	}, nil
 }
 
+const directMediaRetryTimeout = 30 * time.Second
+
 type directMediaRetry struct {
 	sync.Mutex
 	resultURL   string
-	wait        *exsync.Event
+	done        chan struct{}
+	completed   bool
 	requested   bool
+	requestedAt time.Time
+	waiters     int
 	resultType  waMmsRetry.MediaRetryNotification_ResultType
 	decryptFail bool
 }
 
-func (wa *WhatsAppClient) getDirectMediaRetryState(msgID networkid.MessageID, create bool) *directMediaRetry {
+func (wa *WhatsAppClient) acquireDirectMediaRetry(msgID networkid.MessageID) *directMediaRetry {
 	wa.directMediaLock.Lock()
 	defer wa.directMediaLock.Unlock()
 	retry, ok := wa.directMediaRetries[msgID]
-	if !ok && create {
+	if !ok {
 		retry = &directMediaRetry{
-			wait: exsync.NewEvent(),
+			done: make(chan struct{}),
 		}
 		wa.directMediaRetries[msgID] = retry
+	}
+	retry.waiters++
+	return retry
+}
+
+func (wa *WhatsAppClient) releaseDirectMediaRetry(msgID networkid.MessageID, state *directMediaRetry) {
+	wa.directMediaLock.Lock()
+	defer wa.directMediaLock.Unlock()
+	state.waiters--
+	if state.waiters == 0 && wa.directMediaRetries[msgID] == state {
+		delete(wa.directMediaRetries, msgID)
+	}
+}
+
+func (wa *WhatsAppClient) popDirectMediaRetry(msgID networkid.MessageID) *directMediaRetry {
+	wa.directMediaLock.Lock()
+	defer wa.directMediaLock.Unlock()
+	retry, ok := wa.directMediaRetries[msgID]
+	if ok {
+		delete(wa.directMediaRetries, msgID)
 	}
 	return retry
 }
 
 func (wa *WhatsAppClient) requestAndWaitDirectMedia(ctx context.Context, rawMsgID networkid.MessageID, keys *msgconv.FailedMediaKeys) error {
-	state, err := wa.requestDirectMedia(ctx, rawMsgID, keys.Key)
-	if err != nil {
+	state := wa.acquireDirectMediaRetry(rawMsgID)
+	defer wa.releaseDirectMediaRetry(rawMsgID, state)
+	if err := wa.requestDirectMedia(ctx, state, rawMsgID, keys.Key); err != nil {
 		return err
 	}
 	select {
-	case <-state.wait.GetChan():
+	case <-state.done:
 		if state.resultURL != "" {
 			keys.DirectPath = state.resultURL
 			return nil
@@ -359,36 +384,40 @@ func (wa *WhatsAppClient) requestAndWaitDirectMedia(ctx context.Context, rawMsgI
 		default:
 			return mautrix.MNotFound.WithMessage(fmt.Sprintf("Unable to retrieve media: phone returned error code %d", state.resultType)).WithCanRetry(true)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(directMediaRetryTimeout):
 		return mautrix.MNotFound.WithMessage("Phone did not respond in time. Please ensure your phone is connected to the internet and WhatsApp is open.").WithStatus(http.StatusGatewayTimeout).WithCanRetry(true)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-func (wa *WhatsAppClient) requestDirectMedia(ctx context.Context, rawMsgID networkid.MessageID, key []byte) (*directMediaRetry, error) {
-	state := wa.getDirectMediaRetryState(rawMsgID, true)
+func (wa *WhatsAppClient) requestDirectMedia(ctx context.Context, state *directMediaRetry, rawMsgID networkid.MessageID, key []byte) error {
 	state.Lock()
 	defer state.Unlock()
-	if !state.requested {
+	if state.completed {
+		return nil
+	}
+	if !state.requested || time.Since(state.requestedAt) >= directMediaRetryTimeout {
 		zerolog.Ctx(ctx).Debug().Msg("Sending request for missing media in direct download")
 		err := wa.sendMediaRequestDirect(ctx, rawMsgID, key)
 		if err != nil {
-			return nil, fmt.Errorf("failed to send media retry request: %w", err)
+			return fmt.Errorf("failed to send media retry request: %w", err)
 		}
 		state.requested = true
+		state.requestedAt = time.Now()
 	} else {
 		zerolog.Ctx(ctx).Debug().Msg("Media retry request already sent previously, just waiting for response")
 	}
-	return state, nil
+	return nil
 }
 
 func (wa *WhatsAppClient) receiveDirectMediaRetry(ctx context.Context, msg *database.Message, retry *events.MediaRetry) {
-	state := wa.getDirectMediaRetryState(msg.ID, false)
+	state := wa.popDirectMediaRetry(msg.ID)
 	if state != nil {
 		state.Lock()
 		defer func() {
-			state.wait.Set()
+			state.completed = true
+			close(state.done)
 			state.Unlock()
 		}()
 	}
