@@ -3,6 +3,7 @@ package wadb
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"go.mau.fi/util/dbutil"
@@ -125,6 +126,19 @@ const (
 		SET history_chat_jid=$4
 		WHERE bridge_id=$1 AND user_login_id=$2 AND chat_jid=$3
 	`
+	getLIDChatJIDByHistoryChatJID = `
+		SELECT chat_jid
+		FROM whatsapp_history_sync_conversation
+		WHERE bridge_id=$1 AND user_login_id=$2 AND history_chat_jid=$3 AND chat_jid LIKE '%@lid'
+		ORDER BY COALESCE(last_message_timestamp, 0) DESC
+		LIMIT 1
+	`
+	getLIDChatJIDsByHistoryChatJID = `
+		SELECT chat_jid, history_chat_jid
+		FROM whatsapp_history_sync_conversation
+		WHERE bridge_id=$1 AND user_login_id=$2 AND history_chat_jid LIKE '%@s.whatsapp.net' AND chat_jid LIKE '%@lid'
+		ORDER BY COALESCE(last_message_timestamp, 0) ASC
+	`
 )
 
 func (cq *ConversationQuery) Put(ctx context.Context, conv *Conversation) error {
@@ -149,6 +163,31 @@ func (cq *ConversationQuery) MarkSynced(ctx context.Context, loginID networkid.U
 
 func (cq *ConversationQuery) SetHistoryChatJID(ctx context.Context, loginID networkid.UserLoginID, chatJID, historyChatJID types.JID) error {
 	return cq.Exec(ctx, setConversationHistoryChatJID, cq.BridgeID, loginID, chatJID, historyChatJID)
+}
+
+func (cq *ConversationQuery) GetLIDByHistoryChatJID(ctx context.Context, loginID networkid.UserLoginID, historyChatJID types.JID) (chatJID types.JID, err error) {
+	err = cq.GetDB().QueryRow(ctx, getLIDChatJIDByHistoryChatJID, cq.BridgeID, loginID, historyChatJID).Scan(&chatJID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return
+}
+
+func (cq *ConversationQuery) GetHistoryChatJIDToLIDMap(ctx context.Context, loginID networkid.UserLoginID) (map[types.JID]types.JID, error) {
+	rows, err := cq.GetDB().Query(ctx, getLIDChatJIDsByHistoryChatJID, cq.BridgeID, loginID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	res := make(map[types.JID]types.JID)
+	for rows.Next() {
+		var chatJID, historyChatJID types.JID
+		if err = rows.Scan(&chatJID, &historyChatJID); err != nil {
+			return nil, err
+		}
+		res[historyChatJID] = chatJID
+	}
+	return res, rows.Err()
 }
 
 func (cq *ConversationQuery) Get(ctx context.Context, loginID networkid.UserLoginID, chatJID types.JID) (*Conversation, error) {
