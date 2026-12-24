@@ -220,8 +220,8 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 		return
 	}
 	if blob.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND {
-		wa.finishOnDemandHistorySyncRequest(evt.GetPeerDataRequestSessionID())
-		wa.handleOnDemandHistorySync(ctx, blob)
+		requestedPortalJID := wa.finishOnDemandHistorySyncRequest(evt.GetPeerDataRequestSessionID())
+		wa.handleOnDemandHistorySync(ctx, blob, requestedPortalJID)
 		if err = wa.Main.DB.HSNotif.Delete(ctx, rowid); err != nil {
 			log.Err(err).Msg("Failed to delete queued on-demand history sync notification")
 		} else if err = wa.Client.DeleteMedia(ctx, whatsmeow.MediaHistory, evt.GetDirectPath(), evt.GetFileEncSHA256(), evt.GetEncHandle()); err != nil {
@@ -260,12 +260,52 @@ func (wa *WhatsAppClient) downloadAndSaveWAHistorySyncData(ctx context.Context, 
 	return
 }
 
+func parseHistoryLID(raw string) types.JID {
+	if raw == "" {
+		return types.EmptyJID
+	}
+	lid, err := types.ParseJID(raw)
+	if err != nil || lid.Server != types.HiddenUserServer || lid.User == "" {
+		return types.EmptyJID
+	}
+	return lid.ToNonAD()
+}
+
+func (wa *WhatsAppClient) isAllowedHistoryLID(ctx context.Context, pn, lid types.JID, field string) bool {
+	if lid.IsEmpty() || lid.Server != types.HiddenUserServer || lid.User == "" {
+		return false
+	}
+	if wa.IsOwnJID(lid) && !wa.IsOwnJID(pn) {
+		zerolog.Ctx(ctx).Warn().
+			Stringer("lid", lid).
+			Stringer("pn", pn).
+			Str("field", field).
+			Msg("Ignoring own LID on non-self history sync conversation")
+		return false
+	}
+	return true
+}
+
+func (wa *WhatsAppClient) getHistoryConversationLID(ctx context.Context, pn types.JID, conv *waHistorySync.Conversation) types.JID {
+	convLID := parseHistoryLID(conv.GetLidJID())
+	if wa.isAllowedHistoryLID(ctx, pn, convLID, "lid_jid") {
+		return convLID
+	}
+	accountLID := parseHistoryLID(conv.GetAccountLid())
+	if wa.isAllowedHistoryLID(ctx, pn, accountLID, "account_lid") {
+		return accountLID
+	}
+	return types.EmptyJID
+}
+
 func (wa *WhatsAppClient) getHistorySyncChatLIDs(ctx context.Context, evt *waHistorySync.HistorySync) map[types.JID]types.JID {
 	var pns []types.JID
+	var convs []*waHistorySync.Conversation
 	for _, conv := range evt.GetConversations() {
 		jid, err := types.ParseJID(conv.GetID())
 		if err == nil && jid.Server == types.DefaultUserServer && jid != types.PSAJID && jid != types.MetaAIJID {
 			pns = append(pns, jid)
+			convs = append(convs, conv)
 		}
 	}
 	if len(pns) == 0 {
@@ -275,6 +315,35 @@ func (wa *WhatsAppClient) getHistorySyncChatLIDs(ctx context.Context, evt *waHis
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Int("pn_count", len(pns)).Msg("Failed to get LIDs for phone numbers in history sync")
 		return nil
+	}
+	if pnToLID == nil {
+		pnToLID = make(map[types.JID]types.JID)
+	}
+	var unresolvedPNs []types.JID
+	for i, pn := range pns {
+		if _, ok := pnToLID[pn]; ok {
+			continue
+		}
+		if lid := wa.getHistoryConversationLID(ctx, pn, convs[i]); !lid.IsEmpty() {
+			pnToLID[pn] = lid
+		} else {
+			unresolvedPNs = append(unresolvedPNs, pn)
+		}
+	}
+	if len(unresolvedPNs) > 0 {
+		historyMap, err := wa.Main.DB.Conversation.GetHistoryChatJIDToLIDMap(ctx, wa.UserLogin.ID)
+		if err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to load history chat JID mappings from database")
+		} else {
+			for _, pn := range unresolvedPNs {
+				if _, ok := pnToLID[pn]; ok {
+					continue
+				}
+				if lid, ok := historyMap[pn]; ok && wa.isAllowedHistoryLID(ctx, pn, lid, "history_chat_jid") {
+					pnToLID[pn] = lid
+				}
+			}
+		}
 	}
 	return pnToLID
 }
@@ -489,6 +558,14 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 					return fmt.Errorf("failed to mark backfill task as not done for %s: %w", jid, err)
 				}
 				log.Err(err).Msg("Failed to mark backfill task as not done")
+			}
+		} else if jid.Server == types.HiddenUserServer && historyJID.Server == types.DefaultUserServer {
+			err = wa.Main.DB.Conversation.SetHistoryChatJID(ctx, wa.UserLogin.ID, jid, historyJID)
+			if err != nil {
+				if stopOnError {
+					return fmt.Errorf("failed to update history chat JID for %s: %w", jid, err)
+				}
+				log.Err(err).Msg("Failed to update history chat JID")
 			}
 		}
 	}
@@ -1078,17 +1155,19 @@ func (wa *WhatsAppClient) markOnDemandHistorySyncRequestAnswered(sessionID strin
 	wa.onDemandHistorySyncDisabledUntil = time.Time{}
 }
 
-func (wa *WhatsAppClient) finishOnDemandHistorySyncRequest(sessionID string) {
+func (wa *WhatsAppClient) finishOnDemandHistorySyncRequest(sessionID string) types.JID {
 	wa.onDemandHistorySyncLock.Lock()
 	defer wa.onDemandHistorySyncLock.Unlock()
 	for chatJID, req := range wa.onDemandHistorySyncRequests {
 		if req.ID == sessionID {
 			delete(wa.onDemandHistorySyncRequests, chatJID)
+			return chatJID
 		}
 	}
+	return types.EmptyJID
 }
 
-func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *waHistorySync.HistorySync) {
+func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *waHistorySync.HistorySync, requestedPortalJID types.JID) {
 	if len(blob.GetConversations()) > 1 {
 		zerolog.Ctx(ctx).Warn().
 			Int("conversation_count", len(blob.GetConversations())).
@@ -1103,9 +1182,27 @@ func (wa *WhatsAppClient) handleOnDemandHistorySync(ctx context.Context, blob *w
 		if portalJID == types.MetaAIJID {
 			portalJID = types.NewMetaAIJID
 		} else if portalJID.Server == types.DefaultUserServer {
-			lid, err := wa.GetStore().LIDs.GetLIDForPN(ctx, portalJID)
-			if err != nil {
-				zerolog.Ctx(ctx).Err(err).Stringer("lid", portalJID).Msg("Failed to get LID for phone number in on-demand history sync")
+			var lid types.JID
+			var lookupErr error
+			if len(blob.GetConversations()) == 1 && wa.isAllowedHistoryLID(ctx, portalJID, requestedPortalJID, "on_demand_request") {
+				lid = requestedPortalJID
+			}
+			if lid.IsEmpty() {
+				lid, lookupErr = wa.GetStore().LIDs.GetLIDForPN(ctx, portalJID)
+			}
+			if lookupErr == nil && lid.IsEmpty() {
+				lid = wa.getHistoryConversationLID(ctx, portalJID, conv)
+			}
+			if lookupErr == nil && lid.IsEmpty() {
+				historyLID, histErr := wa.Main.DB.Conversation.GetLIDByHistoryChatJID(ctx, wa.UserLogin.ID, portalJID)
+				if histErr != nil {
+					zerolog.Ctx(ctx).Err(histErr).Stringer("pn", portalJID).Msg("Failed to look up history chat JID in on-demand history sync")
+				} else if wa.isAllowedHistoryLID(ctx, portalJID, historyLID, "history_chat_jid") {
+					lid = historyLID
+				}
+			}
+			if lookupErr != nil {
+				zerolog.Ctx(ctx).Err(lookupErr).Stringer("lid", portalJID).Msg("Failed to get LID for phone number in on-demand history sync")
 			} else if lid.IsEmpty() {
 				zerolog.Ctx(ctx).Warn().Stringer("lid", portalJID).Msg("No LID found for phone number in on-demand history sync")
 			} else {
