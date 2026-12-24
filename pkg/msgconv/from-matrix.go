@@ -713,6 +713,29 @@ func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string,
 	return outputPath, nil
 }
 
+func convertM4AToAAC(ctx context.Context, file *os.File) (string, error) {
+	if !ffmpeg.Supported() || !ffmpeg.ProbeSupported() {
+		return "", nil
+	}
+	probe, err := ffmpeg.Probe(ctx, file.Name())
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to probe audio, sending it as-is")
+		return "", nil
+	}
+	if !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
+		return stream.CodecType == "audio" && stream.CodecName != "aac"
+	}) {
+		return "", nil
+	}
+	outputPath, err := ffmpeg.ConvertPath(
+		ctx, file.Name(), ".mp4", []string{"-f", "mp4"}, []string{"-vn", "-c:a", "aac", "-movflags", "+faststart"}, false,
+	)
+	if err != nil {
+		return "", fmt.Errorf("%w (m4a to aac): %w", bridgev2.ErrMediaConvertFailed, err)
+	}
+	return outputPath, nil
+}
+
 func (mc *MessageConverter) getOriginalBridgedSticker(ctx context.Context, info *event.BridgedSticker) (*types.StickerPackItem, error) {
 	if info == nil || info.Network != StickerSourceID || !strings.HasPrefix(info.PackURL, StickerPackURLPrefix) || info.ID == "" {
 		return nil, nil
@@ -824,8 +847,24 @@ func (mc *MessageConverter) reuploadFileToWhatsApp(
 			mediaType = whatsmeow.MediaVideo
 		case event.MsgAudio:
 			switch mime {
-			case "audio/aac", "audio/mp4", "audio/amr", "audio/mpeg", "audio/ogg; codecs=opus":
+			case "audio/aac", "audio/amr", "audio/mpeg", "audio/ogg; codecs=opus":
 				// Allowed
+			case "audio/mp4":
+				replFile, err := convertM4AToAAC(ctx, file)
+				if err != nil {
+					return err
+				} else if replFile != "" {
+					file, err = os.OpenFile(replFile, os.O_RDWR, 0)
+					defer func() {
+						if file != nil {
+							_ = file.Close()
+						}
+						_ = os.Remove(replFile)
+					}()
+					if err != nil {
+						return fmt.Errorf("failed to open converted audio file: %w", err)
+					}
+				}
 			case "audio/ogg":
 				// Hopefully it's opus already
 				mime = "audio/ogg; codecs=opus"
