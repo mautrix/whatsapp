@@ -193,11 +193,11 @@ func (wa *WhatsAppClient) doGhostResync(ctx context.Context, queue map[types.JID
 }
 
 func (wa *WhatsAppClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
-	if ghost.Name != "" && ghost.NameSet {
+	jid := waid.ParseUserID(ghost.ID)
+	if ghost.Name != "" && ghost.NameSet && jid != types.MuseJID {
 		wa.EnqueueGhostResync(ghost)
 		return nil, nil
 	}
-	jid := waid.ParseUserID(ghost.ID)
 	return wa.getUserInfo(ctx, jid, "", ghost.AvatarID == "")
 }
 
@@ -210,8 +210,10 @@ func (wa *WhatsAppClient) getUserInfo(ctx context.Context, jid types.JID, avatar
 }
 
 func (wa *WhatsAppClient) contactToUserInfo(ctx context.Context, jid types.JID, contact types.ContactInfo, avatarID string, fetchAvatar bool) *bridgev2.UserInfo {
-	if jid == types.MetaAIJID && contact.PushName == jid.User {
+	if jid == types.NewMetaAIJID || (jid == types.MetaAIJID && contact.PushName == jid.User) {
 		contact.PushName = "Meta AI"
+	} else if jid == types.MuseJID {
+		contact.PushName = "Muse"
 	} else if jid == types.LegacyPSAJID || jid == types.PSAJID {
 		contact.PushName = "WhatsApp"
 	}
