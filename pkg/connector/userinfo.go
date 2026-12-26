@@ -194,7 +194,7 @@ func (wa *WhatsAppClient) doGhostResync(ctx context.Context, queue map[types.JID
 
 func (wa *WhatsAppClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
 	jid := waid.ParseUserID(ghost.ID)
-	if ghost.Name != "" && ghost.NameSet && jid != types.MuseJID {
+	if ghost.Name != "" && ghost.NameSet && jid != types.MuseJID && jid != types.NewMetaAIJID {
 		wa.EnqueueGhostResync(ghost)
 		return nil, nil
 	}
