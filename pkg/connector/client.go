@@ -51,6 +51,7 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 		historySyncWakeup:         make(chan struct{}, 1),
 		historySyncQueued:         exsync.NewMap[types.JID, time.Time](),
 		forbiddenResyncChecks:     exsync.NewMap[types.JID, time.Time](),
+		inaccessibleChats:         exsync.NewMap[types.JID, time.Time](),
 		resyncQueue:               make(map[types.JID]resyncQueueItem),
 		directMediaRetries:        make(map[networkid.MessageID]*directMediaRetry),
 		mediaRetryLock:            semaphore.NewWeighted(wa.Config.HistorySync.MediaRequests.MaxAsyncHandle),
@@ -118,6 +119,7 @@ type WhatsAppClient struct {
 	historySyncWakeup     chan struct{}
 	historySyncQueued     *exsync.Map[types.JID, time.Time]
 	forbiddenResyncChecks *exsync.Map[types.JID, time.Time]
+	inaccessibleChats     *exsync.Map[types.JID, time.Time]
 	stopLoops             atomic.Pointer[context.CancelFunc]
 	resyncQueue           map[types.JID]resyncQueueItem
 	resyncQueueLock       sync.Mutex

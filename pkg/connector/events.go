@@ -45,11 +45,7 @@ type MessageInfoWrapper struct {
 	wa   *WhatsAppClient
 }
 
-func (evt *MessageInfoWrapper) ShouldCreatePortal() bool {
-	return true
-}
-
-func (evt *MessageInfoWrapper) GetPortalKey() networkid.PortalKey {
+func (evt *MessageInfoWrapper) getPortalJID() types.JID {
 	ms := evt.Info.MessageSource
 	jid := ms.Chat
 	if ms.IsIncomingBroadcast() {
@@ -69,7 +65,15 @@ func (evt *MessageInfoWrapper) GetPortalKey() networkid.PortalKey {
 			jid = ms.RecipientAlt.ToNonAD()
 		}
 	}
-	return evt.wa.makeWAPortalKey(jid)
+	return jid
+}
+
+func (evt *MessageInfoWrapper) ShouldCreatePortal() bool {
+	return !evt.wa.isChatInaccessible(evt.getPortalJID())
+}
+
+func (evt *MessageInfoWrapper) GetPortalKey() networkid.PortalKey {
+	return evt.wa.makeWAPortalKey(evt.getPortalJID())
 }
 
 func (evt *MessageInfoWrapper) AddLogContext(c zerolog.Context) zerolog.Context {

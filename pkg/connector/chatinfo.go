@@ -34,6 +34,17 @@ func (wa *WhatsAppClient) GetChatInfo(ctx context.Context, portal *bridgev2.Port
 var ErrBroadcastList = errors.New("broadcast list bridging is currently not supported")
 var ErrNewsletterNotFound = errors.New("newsletter doesn't exist")
 
+func isInaccessibleChatError(err error) bool {
+	return errors.Is(err, whatsmeow.ErrNotInGroup) ||
+		errors.Is(err, whatsmeow.ErrGroupNotFound) ||
+		errors.Is(err, ErrNewsletterNotFound)
+}
+
+func (wa *WhatsAppClient) isChatInaccessible(jid types.JID) bool {
+	ts, ok := wa.inaccessibleChats.Get(jid.ToNonAD())
+	return ok && time.Since(ts) < time.Hour
+}
+
 func (wa *WhatsAppClient) getChatInfo(ctx context.Context, portalJID types.JID, conv *wadb.Conversation, isNew bool) (wrapped *bridgev2.ChatInfo, err error) {
 	switch portalJID.Server {
 	case types.DefaultUserServer, types.HiddenUserServer, types.BotServer:
@@ -48,19 +59,31 @@ func (wa *WhatsAppClient) getChatInfo(ctx context.Context, portalJID types.JID, 
 			return nil, ErrBroadcastList
 		}
 	case types.GroupServer:
+		if isNew && wa.isChatInaccessible(portalJID) {
+			return nil, whatsmeow.ErrNotInGroup
+		}
 		info, err := wa.Client.GetGroupInfo(ctx, portalJID)
 		if err != nil {
+			if isInaccessibleChatError(err) {
+				wa.inaccessibleChats.Set(portalJID.ToNonAD(), time.Now())
+			}
 			return nil, err
 		}
+		wa.inaccessibleChats.Delete(portalJID.ToNonAD())
 		wrapped = wa.wrapGroupInfo(ctx, info)
 		wrapped.ExtraUpdates = bridgev2.MergeExtraUpdaters(wrapped.ExtraUpdates, updatePortalLastSyncAt)
 	case types.NewsletterServer:
+		if isNew && wa.isChatInaccessible(portalJID) {
+			return nil, ErrNewsletterNotFound
+		}
 		info, err := wa.Client.GetNewsletterInfo(ctx, portalJID)
 		if err != nil {
 			return nil, err
 		} else if info == nil || info.ID.IsEmpty() {
+			wa.inaccessibleChats.Set(portalJID.ToNonAD(), time.Now())
 			return nil, ErrNewsletterNotFound
 		}
+		wa.inaccessibleChats.Delete(portalJID.ToNonAD())
 		wrapped = wa.wrapNewsletterInfo(ctx, info)
 	default:
 		return nil, fmt.Errorf("unsupported server %s", portalJID.Server)
