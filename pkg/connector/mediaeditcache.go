@@ -17,6 +17,7 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"time"
 
@@ -28,12 +29,14 @@ import (
 
 type MediaEditCacheKey struct {
 	MessageID  networkid.MessageID
+	PartID     networkid.PartID
 	PortalMXID id.RoomID
 }
 
 type MediaEditCacheValue struct {
-	Part   *bridgev2.ConvertedMessagePart
-	Expiry time.Time
+	Part      *bridgev2.ConvertedMessagePart
+	EncSHA256 []byte
+	Expiry    time.Time
 }
 
 type MediaEditCache map[MediaEditCacheKey]MediaEditCacheValue
@@ -53,6 +56,10 @@ func (wa *WhatsAppConnector) mediaEditCacheExpireLoop(ctx context.Context) {
 }
 
 func (wa *WhatsAppConnector) AddMediaEditCache(portal *bridgev2.Portal, messageID networkid.MessageID, converted *bridgev2.ConvertedMessagePart) {
+	wa.AddPartMediaEditCache(portal, messageID, "", nil, converted)
+}
+
+func (wa *WhatsAppConnector) AddPartMediaEditCache(portal *bridgev2.Portal, messageID networkid.MessageID, partID networkid.PartID, encSHA256 []byte, converted *bridgev2.ConvertedMessagePart) {
 	if converted.Type != event.EventSticker && !converted.Content.MsgType.IsMedia() {
 		return
 	}
@@ -60,24 +67,62 @@ func (wa *WhatsAppConnector) AddMediaEditCache(portal *bridgev2.Portal, messageI
 	defer wa.mediaEditCacheLock.Unlock()
 	wa.mediaEditCache[MediaEditCacheKey{
 		MessageID:  messageID,
+		PartID:     partID,
 		PortalMXID: portal.MXID,
 	}] = MediaEditCacheValue{
-		Part:   converted,
-		Expiry: time.Now().Add(EditMaxAge + 5*time.Minute),
+		Part:      converted,
+		EncSHA256: bytes.Clone(encSHA256),
+		Expiry:    time.Now().Add(EditMaxAge + 5*time.Minute),
 	}
 }
 
 func (wa *WhatsAppConnector) GetMediaEditCache(portal *bridgev2.Portal, messageID networkid.MessageID) *bridgev2.ConvertedMessagePart {
+	return wa.GetPartMediaEditCache(portal, messageID, "", nil)
+}
+
+func (wa *WhatsAppConnector) GetPartMediaEditCache(portal *bridgev2.Portal, messageID networkid.MessageID, partID networkid.PartID, encSHA256 []byte) *bridgev2.ConvertedMessagePart {
 	wa.mediaEditCacheLock.RLock()
 	defer wa.mediaEditCacheLock.RUnlock()
 	value, ok := wa.mediaEditCache[MediaEditCacheKey{
 		MessageID:  messageID,
+		PartID:     partID,
 		PortalMXID: portal.MXID,
 	}]
 	if !ok || time.Until(value.Expiry) < 0 {
 		return nil
 	}
+	if len(encSHA256) > 0 && !bytes.Equal(value.EncSHA256, encSHA256) {
+		return nil
+	}
 	return value.Part
+}
+
+func (wa *WhatsAppConnector) DeletePartMediaEditCache(portal *bridgev2.Portal, messageID networkid.MessageID, partID networkid.PartID) {
+	wa.mediaEditCacheLock.Lock()
+	defer wa.mediaEditCacheLock.Unlock()
+	delete(wa.mediaEditCache, MediaEditCacheKey{
+		MessageID:  messageID,
+		PartID:     partID,
+		PortalMXID: portal.MXID,
+	})
+}
+
+type jarvisMediaCacheAdapter struct {
+	wa        *WhatsAppConnector
+	portal    *bridgev2.Portal
+	messageID networkid.MessageID
+	hashes    map[networkid.PartID][]byte
+}
+
+func (c *jarvisMediaCacheAdapter) Get(partID networkid.PartID, encSHA256 []byte) *bridgev2.ConvertedMessagePart {
+	return c.wa.GetPartMediaEditCache(c.portal, c.messageID, partID, encSHA256)
+}
+
+func (c *jarvisMediaCacheAdapter) Track(partID networkid.PartID, encSHA256 []byte) {
+	if c.hashes == nil {
+		c.hashes = make(map[networkid.PartID][]byte)
+	}
+	c.hashes[partID] = bytes.Clone(encSHA256)
 }
 
 func (wa *WhatsAppConnector) expireMediaEditCache() {

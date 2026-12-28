@@ -230,7 +230,7 @@ func (wa *WhatsAppConnector) downloadMessageDirectMedia(ctx context.Context, par
 		return nil, fmt.Errorf("no WhatsApp client found on login")
 	}
 	retryKeys := keys
-	if msg.PartID != "" {
+	if msg.PartID != "" || parsedID.Message.Sender.ToNonAD() == types.MuseJID {
 		retryKeys = nil
 	}
 	return wa.makeDirectMediaResponse(ctx, waClient, keys, keys.MimeType, msg.ID, retryKeys, params)

@@ -394,9 +394,11 @@ func (mc *MessageConverter) convertKeepInChatMessage(ctx context.Context, msg *w
 	}, nil
 }
 
-func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, msg *waE2E.AIRichResponseMessage, fullMsg *waE2E.Message) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
+func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.AIRichResponseMessage, fullMsg *waE2E.Message) ([]*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	if msg.GetUnifiedResponse() != nil {
-		return mc.convertUnifiedRichResponseMessage(ctx, msg.GetUnifiedResponse().GetData()), msg.GetContextInfo()
+		ctxInfo := msg.GetContextInfo()
+		isForwarded := ctxInfo.GetIsForwarded() || ctxInfo.GetForwardedAiBotMessageInfo() != nil
+		return mc.convertUnifiedRichResponseMessage(ctx, info, msg.GetUnifiedResponse().GetData(), isForwarded), ctxInfo
 	}
 	var body strings.Builder
 	for i, submsg := range msg.GetSubmessages() {
@@ -409,14 +411,14 @@ func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, msg 
 	}
 	unknownPart, _ := mc.convertUnknownMessage(ctx, fullMsg)
 	if body.Len() == 0 {
-		return unknownPart, msg.GetContextInfo()
+		return []*bridgev2.ConvertedMessagePart{unknownPart}, msg.GetContextInfo()
 	}
 	content := format.RenderMarkdown(body.String(), true, false)
-	return &bridgev2.ConvertedMessagePart{
+	return []*bridgev2.ConvertedMessagePart{{
 		Type:    event.EventMessage,
 		Content: &content,
 		Extra:   unknownPart.Extra,
-	}, msg.GetContextInfo()
+	}}, msg.GetContextInfo()
 }
 
 func formatMoney(value float64, decimals int, currency string) string {
