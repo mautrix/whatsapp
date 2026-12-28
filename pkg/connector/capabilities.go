@@ -14,7 +14,6 @@ import (
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 
-	"go.mau.fi/mautrix-whatsapp/pkg/msgconv"
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
 )
 
@@ -61,6 +60,7 @@ func (wa *WhatsAppConnector) GetBridgeInfoVersion() (info, caps int) {
 }
 
 const WAMaxFileSize = 2000 * 1024 * 1024
+const WAMaxImageSize = 16 * 1024 * 1024
 const EditMaxAge = 15 * time.Minute
 const MaxTextLength = 65536
 
@@ -115,7 +115,7 @@ func initCaps() {
 				},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: MaxTextLength,
-				MaxSize:          msgconv.MaxImageSize,
+				MaxSize:          WAMaxImageSize,
 			},
 			event.MsgAudio: {
 				MimeTypes: map[string]event.CapabilitySupportLevel{
