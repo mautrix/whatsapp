@@ -56,10 +56,11 @@ func (wa *WhatsAppConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilit
 }
 
 func (wa *WhatsAppConnector) GetBridgeInfoVersion() (info, caps int) {
-	return 1, 12
+	return 1, 13
 }
 
 const WAMaxFileSize = 2000 * 1024 * 1024
+const WAMaxImageSize = 16 * 1024 * 1024
 const EditMaxAge = 15 * time.Minute
 const MaxTextLength = 65536
 
@@ -71,7 +72,7 @@ func supportedIfFFmpeg() event.CapabilitySupportLevel {
 }
 
 func capID() string {
-	base := "fi.mau.whatsapp.capabilities.2026_11_17"
+	base := "fi.mau.whatsapp.capabilities.2026_12_28"
 	if ffmpeg.Supported() {
 		return base + "+ffmpeg"
 	}
@@ -114,7 +115,7 @@ func initCaps() {
 				},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: MaxTextLength,
-				MaxSize:          WAMaxFileSize,
+				MaxSize:          WAMaxImageSize,
 			},
 			event.MsgAudio: {
 				MimeTypes: map[string]event.CapabilitySupportLevel{
