@@ -51,7 +51,13 @@ const (
 	contextKeyPortal
 	contextKeyPartID
 	ContextKeyEditTargetID
+	ContextKeyJarvisMediaCache
 )
+
+type JarvisMediaCache interface {
+	Get(partID networkid.PartID, encSHA256 []byte) *bridgev2.ConvertedMessagePart
+	Track(partID networkid.PartID, encSHA256 []byte)
+}
 
 func getClient(ctx context.Context) *whatsmeow.Client {
 	return ctx.Value(contextKeyClient).(*whatsmeow.Client)
@@ -73,6 +79,11 @@ func getEditTargetID(ctx context.Context) types.MessageID {
 func getPartID(ctx context.Context) networkid.PartID {
 	partID, _ := ctx.Value(contextKeyPartID).(networkid.PartID)
 	return partID
+}
+
+func getJarvisMediaCache(ctx context.Context) JarvisMediaCache {
+	cache, _ := ctx.Value(ContextKeyJarvisMediaCache).(JarvisMediaCache)
+	return cache
 }
 
 func (mc *MessageConverter) getBasicUserInfo(ctx context.Context, user types.JID) (id.UserID, string, error) {
@@ -238,7 +249,10 @@ func (mc *MessageConverter) ToMatrix(
 	case waMsg.KeepInChatMessage != nil:
 		part, contextInfo = mc.convertKeepInChatMessage(ctx, waMsg.KeepInChatMessage)
 	case waMsg.RichResponseMessage != nil:
-		part, contextInfo = mc.convertRichResponseMessage(ctx, waMsg.RichResponseMessage, waMsg)
+		var rrParts []*bridgev2.ConvertedMessagePart
+		rrParts, contextInfo = mc.convertRichResponseMessage(ctx, info, waMsg.RichResponseMessage, waMsg)
+		part = rrParts[0]
+		extraParts = rrParts[1:]
 	case waMsg.ImageMessage != nil:
 		part, contextInfo = mc.convertMediaMessage(ctx, waMsg.ImageMessage, "photo", info, isViewOnce, previouslyConvertedPart)
 	case waMsg.StickerMessage != nil:
@@ -318,11 +332,13 @@ func (mc *MessageConverter) ToMatrix(
 	mc.addMentions(ctx, contextInfo.GetMentionedJID(), part.Content)
 	mc.addGroupMentions(contextInfo.GetGroupMentions(), part.Content)
 	if contextInfo.GetIsSpoiler() {
-		if part.Extra == nil {
-			part.Extra = map[string]any{}
+		for _, cmPart := range cm.Parts {
+			if cmPart.Extra == nil {
+				cmPart.Extra = map[string]any{}
+			}
+			cmPart.Extra["page.codeberg.everypizza.msc4193.spoiler"] = true
+			cmPart.Extra["town.robin.msc3725.content_warning"] = map[string]any{"type": "town.robin.msc3725.spoiler"}
 		}
-		part.Extra["page.codeberg.everypizza.msc4193.spoiler"] = true
-		part.Extra["town.robin.msc3725.content_warning"] = map[string]any{"type": "town.robin.msc3725.spoiler"}
 	}
 	if contextInfo.GetNonJIDMentions() == 1 {
 		part.Content.Mentions.Room = true
@@ -368,8 +384,12 @@ func (mc *MessageConverter) ToMatrix(
 		}
 		// TODO set reply to room
 	}
-	if contextInfo.GetIsForwarded() && part.Content.MSC4553Forwarded == nil {
-		part.Content = part.ToForward().WrapInContent()
+	if contextInfo.GetIsForwarded() {
+		for _, cmPart := range cm.Parts {
+			if cmPart.Content.MSC4553Forwarded == nil {
+				cmPart.Content = cmPart.ToForward().WrapInContent()
+			}
+		}
 	}
 	commentTarget := waMsg.GetEncCommentMessage().GetTargetMessageKey()
 	if commentTarget == nil {

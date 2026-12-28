@@ -67,7 +67,8 @@ func (mc *MessageConverter) convertMediaMessage(
 	}
 	preparedMedia := prepareMediaMessage(msg)
 	preparedMedia.TypeDescription = typeName
-	if preparedMedia.FileName != "" && preparedMedia.Body != preparedMedia.FileName {
+	_, isJarvis := msg.(*jarvisMediaMessage)
+	if !isJarvis && preparedMedia.FileName != "" && preparedMedia.Body != preparedMedia.FileName {
 		mc.parseFormatting(preparedMedia.MessageEventContent, false, false)
 	}
 	contextInfo = preparedMedia.ContextInfo
@@ -93,6 +94,10 @@ func (mc *MessageConverter) convertMediaMessage(
 		EncSHA256: msg.GetFileEncSHA256(),
 		MimeType:  msg.GetMimetype(),
 	}
+	retryMediaKeys := mediaKeys
+	if isJarvis {
+		retryMediaKeys = nil
+	}
 	if mc.DirectMedia {
 		if preparedMedia.Info.MimeType == "application/was" {
 			preparedMedia.Info.MimeType = "video/lottie+json"
@@ -100,14 +105,19 @@ func (mc *MessageConverter) convertMediaMessage(
 			preparedMedia.FileName = "sticker.json"
 		}
 		preparedMedia.FillFileName()
-		var err error
-		portal := getPortal(ctx)
-		idOverride := getEditTargetID(ctx)
-		preparedMedia.URL, preparedMedia.File, err = portal.Bridge.GenerateContentURI(
-			ctx, portal.MXID, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg), getPartID(ctx)),
-		)
-		if err != nil {
-			return mc.makeMediaFailure(ctx, preparedMedia, nil, fmt.Errorf("failed to generate content URI: %w", err)), contextInfo
+		if isJarvis && cachedPart != nil && cachedPart.Content != nil && (cachedPart.Content.URL != "" || cachedPart.Content.File != nil) {
+			preparedMedia.URL = cachedPart.Content.URL
+			preparedMedia.File = cloneEncryptedFileInfo(cachedPart.Content.File)
+		} else {
+			var err error
+			portal := getPortal(ctx)
+			idOverride := getEditTargetID(ctx)
+			preparedMedia.URL, preparedMedia.File, err = portal.Bridge.GenerateContentURI(
+				ctx, portal.MXID, waid.MakeMediaID(messageInfo, idOverride, portal.Receiver, getMediaIDVersion(msg), getPartID(ctx)),
+			)
+			if err != nil {
+				return mc.makeMediaFailure(ctx, preparedMedia, nil, fmt.Errorf("failed to generate content URI: %w", err)), contextInfo
+			}
 		}
 		mediaKeys.DirectPath = msg.GetDirectPath()
 		directMediaMeta, err := json.Marshal(mediaKeys)
@@ -115,7 +125,7 @@ func (mc *MessageConverter) convertMediaMessage(
 			panic(err)
 		}
 		if mediaKeys.DirectPath == "" {
-			part = mc.makeMediaFailure(ctx, preparedMedia, mediaKeys, whatsmeow.ErrNoURLPresent)
+			part = mc.makeMediaFailure(ctx, preparedMedia, retryMediaKeys, whatsmeow.ErrNoURLPresent)
 		} else {
 			part = &bridgev2.ConvertedMessagePart{
 				Type:    preparedMedia.Type,
@@ -126,8 +136,20 @@ func (mc *MessageConverter) convertMediaMessage(
 				},
 			}
 		}
+	} else if isJarvis && cachedPart != nil && cachedPart.Content != nil && (cachedPart.Content.URL != "" || cachedPart.Content.File != nil) {
+		preparedMedia.FillFileName()
+		preparedMedia.URL = cachedPart.Content.URL
+		preparedMedia.File = cloneEncryptedFileInfo(cachedPart.Content.File)
+		if cachedPart.Content.Info != nil && cachedPart.Content.Info.Size > 0 {
+			preparedMedia.Info.Size = cachedPart.Content.Info.Size
+		}
+		part = &bridgev2.ConvertedMessagePart{
+			Type:    preparedMedia.Type,
+			Content: preparedMedia.MessageEventContent,
+			Extra:   preparedMedia.Extra,
+		}
 	} else if err := mc.reuploadWhatsAppAttachment(ctx, msg, preparedMedia); err != nil {
-		part = mc.makeMediaFailure(ctx, preparedMedia, mediaKeys, err)
+		part = mc.makeMediaFailure(ctx, preparedMedia, retryMediaKeys, err)
 	} else {
 		part = &bridgev2.ConvertedMessagePart{
 			Type:    preparedMedia.Type,
@@ -342,6 +364,20 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 			}
 		}
 		data.FileName = "video" + exmime.ExtensionFromMimetype(msg.GetMimetype())
+	case *jarvisMediaMessage:
+		data.MsgType = msg.MsgType
+		data.FileName = msg.FileName
+		if msg.Seconds > 0 {
+			data.Info.Duration = int(msg.Seconds) * 1000
+			if msg.MsgType == event.MsgAudio {
+				data.MSC1767Audio = &event.MSC1767Audio{
+					Duration: data.Info.Duration,
+				}
+			}
+		}
+		if msg.Caption == "" {
+			data.Body = data.FileName
+		}
 	default:
 		panic(fmt.Errorf("unknown media message type %T", rawMsg))
 	}

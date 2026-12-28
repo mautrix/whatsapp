@@ -22,11 +22,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"maps"
 	"strings"
 
 	"github.com/rs/zerolog"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/richresponse"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/crypto/canonicaljson"
@@ -35,7 +37,7 @@ import (
 	"maunium.net/go/mautrix/format/mdext"
 )
 
-func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Context, data []byte) *bridgev2.ConvertedMessagePart {
+func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Context, info *types.MessageInfo, data []byte, isForwarded bool) []*bridgev2.ConvertedMessagePart {
 	extra := map[string]any{}
 	_, canonicalErr := canonicaljson.Marshal(json.RawMessage(data))
 	if canonicalErr == nil && len(data) < 24*1024 {
@@ -49,6 +51,21 @@ func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Contex
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to unmarshal unified rich response message")
 		rrMsg.Sections = nil
 	}
+	if info.Chat == types.MuseJID && !info.IsFromMe && !isForwarded {
+		if parts := mc.convertJarvisRichResponse(ctx, info, data); len(parts) > 0 {
+			if len(data)+len(parts[0].Content.Body)+len(parts[0].Content.FormattedBody) > 40000 {
+				delete(extra, "fi.mau.whatsapp.rich_message")
+				delete(extra, "fi.mau.whatsapp.non_json_rich_message")
+			}
+			extra["fi.mau.whatsapp.rich_response_id"] = rrMsg.ResponseID
+			if parts[0].Extra == nil {
+				parts[0].Extra = extra
+			} else {
+				maps.Copy(parts[0].Extra, extra)
+			}
+			return parts
+		}
+	}
 	var htmlBuf strings.Builder
 	for _, mv := range rrMsg.Sections {
 		if mv.Model == nil {
@@ -59,14 +76,14 @@ func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Contex
 		}
 	}
 	if htmlBuf.Len() == 0 {
-		return &bridgev2.ConvertedMessagePart{
+		return []*bridgev2.ConvertedMessagePart{{
 			Type: event.EventMessage,
 			Content: &event.MessageEventContent{
 				MsgType: event.MsgNotice,
 				Body:    "Unknown message type, please view it on the WhatsApp app",
 			},
 			Extra: extra,
-		}
+		}}
 	}
 	content := format.HTMLToContent(htmlBuf.String())
 	if len(data)+len(content.Body)+len(content.FormattedBody) > 40000 {
@@ -74,11 +91,11 @@ func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Contex
 		delete(extra, "fi.mau.whatsapp.non_json_rich_message")
 	}
 	extra["fi.mau.whatsapp.rich_response_id"] = rrMsg.ResponseID
-	return &bridgev2.ConvertedMessagePart{
+	return []*bridgev2.ConvertedMessagePart{{
 		Type:    event.EventMessage,
 		Content: &content,
 		Extra:   extra,
-	}
+	}}
 }
 
 const maxRichResponseSpacing = 4

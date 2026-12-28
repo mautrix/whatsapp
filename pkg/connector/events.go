@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"time"
 
@@ -180,9 +181,6 @@ func (evt *WAMessageEvent) PostHandle(ctx context.Context, portal *bridgev2.Port
 }
 
 func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message) (*bridgev2.ConvertedEdit, error) {
-	if len(existing) > 1 {
-		zerolog.Ctx(ctx).Warn().Msg("Got edit to message with multiple parts")
-	}
 	var editedMsg *waE2E.Message
 	var previouslyConvertedPart *bridgev2.ConvertedMessagePart
 	targetMessage := existing[0].ID
@@ -240,6 +238,16 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		editTargetID = parsedTarget.ID
 	}
 	ctx = context.WithValue(ctx, msgconv.ContextKeyEditTargetID, editTargetID)
+	isMuseRichResponse := info.Chat == types.MuseJID && !info.IsFromMe && editedMsg.GetRichResponseMessage() != nil
+	var jarvisCache *jarvisMediaCacheAdapter
+	if isMuseRichResponse && targetMessage != "" {
+		jarvisCache = &jarvisMediaCacheAdapter{
+			wa:        evt.wa.Main,
+			portal:    portal,
+			messageID: targetMessage,
+		}
+		ctx = context.WithValue(ctx, msgconv.ContextKeyJarvisMediaCache, jarvisCache)
+	}
 	cm := evt.wa.Main.MsgConv.ToMatrix(
 		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &info, evt.isViewOnce(), false, previouslyConvertedPart,
 	)
@@ -258,26 +266,146 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		evt.postHandle = func() {
 			evt.wa.processFailedMedia(ctx, portal.PortalKey, targetMessage, cm, false)
 		}
-	} else if len(cm.Parts) > 0 && targetMessage != "" {
+	} else if len(cm.Parts) > 0 && targetMessage != "" && editedMsg.GetRichResponseMessage() == nil {
 		evt.wa.Main.AddMediaEditCache(portal, targetMessage, cm.Parts[0])
 	}
-	editPart := cm.Parts[0].ToEditPart(existing[0])
-	if evt.isUndecryptableUpsertSubEvent || evt.dontRenderEdited {
-		if editPart.TopLevelExtra == nil {
-			editPart.TopLevelExtra = make(map[string]any)
-		}
-		editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
+	existingByID := make(map[networkid.PartID]*database.Message, len(existing))
+	for _, part := range existing {
+		existingByID[part.PartID] = part
 	}
 	edit := &bridgev2.ConvertedEdit{
-		ModifiedParts: []*bridgev2.ConvertedEditPart{editPart},
+		ModifiedParts: make([]*bridgev2.ConvertedEditPart, 0, min(len(cm.Parts), len(existing))),
 	}
-	if len(cm.Parts) > len(existing) {
+	var addedParts []*bridgev2.ConvertedMessagePart
+	for _, part := range cm.Parts {
+		if existingPart, ok := existingByID[part.ID]; ok {
+			delete(existingByID, part.ID)
+			if isMuseRichResponse && (part.Content == nil || !part.Content.MsgType.IsMedia()) {
+				if existingMM, ok := existingPart.Metadata.(*waid.MessageMetadata); ok && existingMM != nil {
+					existingMM.DirectMediaMeta = nil
+				}
+			}
+			var prevCached *bridgev2.ConvertedMessagePart
+			if jarvisCache != nil {
+				prevCached = evt.wa.Main.GetPartMediaEditCache(portal, targetMessage, part.ID, nil)
+			}
+			editPart := part.ToEditPart(existingPart)
+			if jarvisCache != nil && isUnchangedJarvisMatrixMedia(prevCached, part) {
+				editPart.DontBridge = true
+			} else if evt.isUndecryptableUpsertSubEvent || evt.dontRenderEdited {
+				if editPart.TopLevelExtra == nil {
+					editPart.TopLevelExtra = make(map[string]any)
+				}
+				editPart.TopLevelExtra["com.beeper.dont_render_edited"] = true
+			}
+			edit.ModifiedParts = append(edit.ModifiedParts, editPart)
+			if targetMessage != "" {
+				if jarvisCache != nil {
+					if hash, ok := jarvisCache.hashes[part.ID]; ok && part.Content != nil && part.Content.MsgType.IsMedia() {
+						evt.wa.Main.AddPartMediaEditCache(portal, targetMessage, part.ID, hash, msgconv.CloneConvertedPart(part))
+					} else {
+						evt.wa.Main.DeletePartMediaEditCache(portal, targetMessage, part.ID)
+					}
+				} else if part.ID != "" && (part.Content == nil || !part.Content.MsgType.IsMedia()) {
+					evt.wa.Main.DeletePartMediaEditCache(portal, targetMessage, part.ID)
+				}
+			}
+		} else {
+			addedParts = append(addedParts, part)
+			if jarvisCache != nil {
+				if hash, ok := jarvisCache.hashes[part.ID]; ok && part.Content != nil && part.Content.MsgType.IsMedia() {
+					evt.wa.Main.AddPartMediaEditCache(portal, targetMessage, part.ID, hash, msgconv.CloneConvertedPart(part))
+				}
+			}
+		}
+	}
+	if len(addedParts) > 0 {
 		edit.AddedParts = &bridgev2.ConvertedMessage{
-			Parts:     cm.Parts[len(existing):],
-			Disappear: cm.Disappear,
+			Parts:      addedParts,
+			Disappear:  cm.Disappear,
+			ThreadRoot: cm.ThreadRoot,
+		}
+	}
+	if len(existingByID) > 0 {
+		for _, part := range existing {
+			if _, ok := existingByID[part.PartID]; ok {
+				edit.DeletedParts = append(edit.DeletedParts, part)
+				if targetMessage != "" {
+					evt.wa.Main.DeletePartMediaEditCache(portal, targetMessage, part.PartID)
+				}
+			}
 		}
 	}
 	return edit, nil
+}
+
+func isUnchangedJarvisMatrixMedia(prev, curr *bridgev2.ConvertedMessagePart) bool {
+	if prev == nil || curr == nil || prev.Content == nil || curr.Content == nil {
+		return false
+	}
+	if prev.Type != curr.Type || prev.Content.MsgType != curr.Content.MsgType || !curr.Content.MsgType.IsMedia() {
+		return false
+	}
+	if prev.Content.Body != curr.Content.Body ||
+		prev.Content.FileName != curr.Content.FileName ||
+		prev.Content.URL != curr.Content.URL ||
+		prev.Content.Format != curr.Content.Format ||
+		prev.Content.FormattedBody != curr.Content.FormattedBody {
+		return false
+	}
+	if (prev.Content.File == nil) != (curr.Content.File == nil) {
+		return false
+	}
+	if prev.Content.File != nil && prev.Content.File.URL != curr.Content.File.URL {
+		return false
+	}
+	if (prev.Content.Info == nil) != (curr.Content.Info == nil) {
+		return false
+	}
+	if prev.Content.Info != nil {
+		pi, ci := prev.Content.Info, curr.Content.Info
+		if pi.MimeType != ci.MimeType || pi.Size != ci.Size || pi.Width != ci.Width || pi.Height != ci.Height || pi.Duration != ci.Duration {
+			return false
+		}
+		if (len(pi.Extra) != 0 || len(ci.Extra) != 0) && !reflect.DeepEqual(pi.Extra, ci.Extra) {
+			return false
+		}
+	}
+	if (prev.Content.MSC1767Audio == nil) != (curr.Content.MSC1767Audio == nil) {
+		return false
+	}
+	if prev.Content.MSC1767Audio != nil {
+		pa, ca := prev.Content.MSC1767Audio, curr.Content.MSC1767Audio
+		if pa.Duration != ca.Duration || !slices.Equal(pa.Waveform, ca.Waveform) {
+			return false
+		}
+	}
+	return isJarvisExtraEqual(prev.Extra, curr.Extra)
+}
+
+func isJarvisExtraEqual(a, b map[string]any) bool {
+	isIgnored := func(k string) bool {
+		return k == "fi.mau.whatsapp.rich_message" ||
+			k == "fi.mau.whatsapp.non_json_rich_message" ||
+			k == "fi.mau.whatsapp.rich_response_id"
+	}
+	for k, va := range a {
+		if isIgnored(k) {
+			continue
+		}
+		if vb, ok := b[k]; !ok || !reflect.DeepEqual(va, vb) {
+			return false
+		}
+	}
+	for k := range b {
+		if isIgnored(k) {
+			continue
+		}
+		if _, ok := a[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (evt *WAMessageEvent) GetSender() bridgev2.EventSender {
@@ -377,17 +505,28 @@ func (evt *WAMessageEvent) addMuseProfile(portal *bridgev2.Portal, converted *br
 		Displayname: portal.Name,
 	}
 	if portal.AvatarMXC != "" {
-		profile.AvatarURL = &portal.AvatarMXC
+		avatarURL := portal.AvatarMXC
+		profile.AvatarURL = &avatarURL
 	}
 	for _, part := range converted.Parts {
 		if part.Content != nil {
-			part.Content.BeeperPerMessageProfile = profile
+			part.Content.BeeperPerMessageProfile = ptr.Clone(profile)
 		}
 	}
 }
 
 func (evt *WAMessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI) (*bridgev2.ConvertedMessage, error) {
 	evt.wa.EnqueuePortalResync(portal, false)
+	isMuseRichResponse := evt.Info.Chat == types.MuseJID && !evt.Info.IsFromMe && evt.Message.GetRichResponseMessage() != nil
+	var jarvisCache *jarvisMediaCacheAdapter
+	if isMuseRichResponse {
+		jarvisCache = &jarvisMediaCacheAdapter{
+			wa:        evt.wa.Main,
+			portal:    portal,
+			messageID: evt.GetID(),
+		}
+		ctx = context.WithValue(ctx, msgconv.ContextKeyJarvisMediaCache, jarvisCache)
+	}
 	converted := evt.wa.Main.MsgConv.ToMatrix(
 		ctx, portal, evt.wa.Client, intent, evt.Message, evt.MsgEvent.RawMessage, &evt.Info, evt.isViewOnce(), false, nil,
 	)
@@ -396,7 +535,13 @@ func (evt *WAMessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.
 		evt.postHandle = func() {
 			evt.wa.processFailedMedia(ctx, portal.PortalKey, evt.GetID(), converted, false)
 		}
-	} else if len(converted.Parts) > 0 {
+	} else if jarvisCache != nil {
+		for _, part := range converted.Parts {
+			if hash, ok := jarvisCache.hashes[part.ID]; ok && part.Content != nil && part.Content.MsgType.IsMedia() {
+				evt.wa.Main.AddPartMediaEditCache(portal, evt.GetID(), part.ID, hash, msgconv.CloneConvertedPart(part))
+			}
+		}
+	} else if len(converted.Parts) > 0 && evt.Message.GetRichResponseMessage() == nil {
 		evt.wa.Main.AddMediaEditCache(portal, evt.GetID(), converted.Parts[0])
 	}
 	return converted, nil
