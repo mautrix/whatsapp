@@ -153,7 +153,11 @@ func gjsonString(r gjson.Result) string {
 func normalizeJarvisMimeType(mimeType string) string {
 	mimeType = strings.TrimSpace(mimeType)
 	if idx := strings.IndexByte(mimeType, ';'); idx >= 0 {
-		return strings.ToLower(strings.TrimSpace(mimeType[:idx])) + mimeType[idx:]
+		base := strings.ToLower(strings.TrimSpace(mimeType[:idx]))
+		if base == "" {
+			return ""
+		}
+		return base + mimeType[idx:]
 	}
 	return strings.ToLower(mimeType)
 }

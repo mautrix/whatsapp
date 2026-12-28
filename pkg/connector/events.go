@@ -108,7 +108,7 @@ type WAMessageEvent struct {
 	parsedMessageType             string
 	isUndecryptableUpsertSubEvent bool
 	dontRenderEdited              bool
-	postHandle                    func()
+	postHandle                    func(bridgev2.EventHandlingResult)
 }
 
 var (
@@ -123,7 +123,7 @@ var (
 	_ bridgev2.RemoteReactionWithMeta         = (*WAMessageEvent)(nil)
 	_ bridgev2.RemoteEdit                     = (*WAMessageEvent)(nil)
 	_ bridgev2.RemoteMessageRemove            = (*WAMessageEvent)(nil)
-	_ bridgev2.RemotePostHandler              = (*WAMessageEvent)(nil)
+	_ bridgev2.RemotePostHandlerWithResult    = (*WAMessageEvent)(nil)
 )
 
 func (evt *WAMessageEvent) GetStreamOrder() int64 {
@@ -173,11 +173,23 @@ func (evt *WAMessageEvent) PreHandle(ctx context.Context, portal *bridgev2.Porta
 	log.Debug().Msg("Finished resyncing after LID change")
 }
 
-func (evt *WAMessageEvent) PostHandle(ctx context.Context, portal *bridgev2.Portal) {
+func (evt *WAMessageEvent) addPostHandle(fn func(bridgev2.EventHandlingResult)) {
+	if prev := evt.postHandle; prev != nil {
+		evt.postHandle = func(res bridgev2.EventHandlingResult) {
+			prev(res)
+			fn(res)
+		}
+	} else {
+		evt.postHandle = fn
+	}
+}
+
+func (evt *WAMessageEvent) PostHandleWithResult(ctx context.Context, portal *bridgev2.Portal, res bridgev2.EventHandlingResult) bridgev2.EventHandlingResult {
 	if ph := evt.postHandle; ph != nil {
 		evt.postHandle = nil
-		ph()
+		ph(res)
 	}
+	return res
 }
 
 func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message) (*bridgev2.ConvertedEdit, error) {
@@ -263,9 +275,9 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		cm.Parts[0].Content.MsgType = event.MsgImage
 	}
 	if evt.isUndecryptableUpsertSubEvent && isFailedMedia(cm) {
-		evt.postHandle = func() {
+		evt.addPostHandle(func(bridgev2.EventHandlingResult) {
 			evt.wa.processFailedMedia(ctx, portal.PortalKey, targetMessage, cm, false)
-		}
+		})
 	} else if len(cm.Parts) > 0 && targetMessage != "" && editedMsg.GetRichResponseMessage() == nil {
 		evt.wa.Main.AddMediaEditCache(portal, targetMessage, cm.Parts[0])
 	}
@@ -276,6 +288,9 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 	edit := &bridgev2.ConvertedEdit{
 		ModifiedParts: make([]*bridgev2.ConvertedEditPart, 0, min(len(cm.Parts), len(existing))),
 	}
+	var pendingAdds []pendingMediaCacheWrite
+	var pendingDeletes []networkid.PartID
+	var dirtyOnFail []networkid.PartID
 	var addedParts []*bridgev2.ConvertedMessagePart
 	for _, part := range cm.Parts {
 		if existingPart, ok := existingByID[part.ID]; ok {
@@ -301,20 +316,31 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 			edit.ModifiedParts = append(edit.ModifiedParts, editPart)
 			if targetMessage != "" {
 				if jarvisCache != nil {
+					if !editPart.DontBridge {
+						dirtyOnFail = append(dirtyOnFail, part.ID)
+					}
 					if hash, ok := jarvisCache.hashes[part.ID]; ok && part.Content != nil && part.Content.MsgType.IsMedia() {
-						evt.wa.Main.AddPartMediaEditCache(portal, targetMessage, part.ID, hash, msgconv.CloneConvertedPart(part))
+						pendingAdds = append(pendingAdds, pendingMediaCacheWrite{
+							partID: part.ID,
+							hash:   hash,
+							part:   msgconv.CloneConvertedPart(part),
+						})
 					} else {
-						evt.wa.Main.DeletePartMediaEditCache(portal, targetMessage, part.ID)
+						pendingDeletes = append(pendingDeletes, part.ID)
 					}
 				} else if part.ID != "" && (part.Content == nil || !part.Content.MsgType.IsMedia()) {
-					evt.wa.Main.DeletePartMediaEditCache(portal, targetMessage, part.ID)
+					pendingDeletes = append(pendingDeletes, part.ID)
 				}
 			}
 		} else {
 			addedParts = append(addedParts, part)
 			if jarvisCache != nil {
 				if hash, ok := jarvisCache.hashes[part.ID]; ok && part.Content != nil && part.Content.MsgType.IsMedia() {
-					evt.wa.Main.AddPartMediaEditCache(portal, targetMessage, part.ID, hash, msgconv.CloneConvertedPart(part))
+					pendingAdds = append(pendingAdds, pendingMediaCacheWrite{
+						partID: part.ID,
+						hash:   hash,
+						part:   msgconv.CloneConvertedPart(part),
+					})
 				}
 			}
 		}
@@ -331,12 +357,37 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 			if _, ok := existingByID[part.PartID]; ok {
 				edit.DeletedParts = append(edit.DeletedParts, part)
 				if targetMessage != "" {
-					evt.wa.Main.DeletePartMediaEditCache(portal, targetMessage, part.PartID)
+					pendingDeletes = append(pendingDeletes, part.PartID)
+					if jarvisCache != nil {
+						dirtyOnFail = append(dirtyOnFail, part.PartID)
+					}
 				}
 			}
 		}
 	}
+	if targetMessage != "" && (len(pendingAdds) > 0 || len(pendingDeletes) > 0 || len(dirtyOnFail) > 0) {
+		evt.addPostHandle(func(res bridgev2.EventHandlingResult) {
+			if !res.Success {
+				for _, partID := range dirtyOnFail {
+					evt.wa.Main.DeletePartMediaEditCache(portal, targetMessage, partID)
+				}
+				return
+			}
+			for _, add := range pendingAdds {
+				evt.wa.Main.AddPartMediaEditCache(portal, targetMessage, add.partID, add.hash, add.part)
+			}
+			for _, partID := range pendingDeletes {
+				evt.wa.Main.DeletePartMediaEditCache(portal, targetMessage, partID)
+			}
+		})
+	}
 	return edit, nil
+}
+
+type pendingMediaCacheWrite struct {
+	partID networkid.PartID
+	hash   []byte
+	part   *bridgev2.ConvertedMessagePart
 }
 
 func isUnchangedJarvisMatrixMedia(prev, curr *bridgev2.ConvertedMessagePart) bool {
@@ -532,14 +583,30 @@ func (evt *WAMessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.
 	)
 	evt.addMuseProfile(portal, converted)
 	if isFailedMedia(converted) {
-		evt.postHandle = func() {
+		evt.addPostHandle(func(bridgev2.EventHandlingResult) {
 			evt.wa.processFailedMedia(ctx, portal.PortalKey, evt.GetID(), converted, false)
-		}
+		})
 	} else if jarvisCache != nil {
+		msgID := evt.GetID()
+		var pendingAdds []pendingMediaCacheWrite
 		for _, part := range converted.Parts {
 			if hash, ok := jarvisCache.hashes[part.ID]; ok && part.Content != nil && part.Content.MsgType.IsMedia() {
-				evt.wa.Main.AddPartMediaEditCache(portal, evt.GetID(), part.ID, hash, msgconv.CloneConvertedPart(part))
+				pendingAdds = append(pendingAdds, pendingMediaCacheWrite{
+					partID: part.ID,
+					hash:   hash,
+					part:   msgconv.CloneConvertedPart(part),
+				})
 			}
+		}
+		if len(pendingAdds) > 0 {
+			evt.addPostHandle(func(res bridgev2.EventHandlingResult) {
+				if !res.Success {
+					return
+				}
+				for _, add := range pendingAdds {
+					evt.wa.Main.AddPartMediaEditCache(portal, msgID, add.partID, add.hash, add.part)
+				}
+			})
 		}
 	} else if len(converted.Parts) > 0 && evt.Message.GetRichResponseMessage() == nil {
 		evt.wa.Main.AddMediaEditCache(portal, evt.GetID(), converted.Parts[0])
