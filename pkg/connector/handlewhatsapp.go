@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -317,6 +318,11 @@ func (wa *WhatsAppClient) ensureAltJIDs(ctx context.Context, info *types.Message
 	return true
 }
 
+func (wa *WhatsAppClient) queueRemoteEvent(evt bridgev2.RemoteEvent) bool {
+	res := wa.UserLogin.QueueRemoteEvent(evt)
+	return res.Success || isInaccessibleChatError(res.Error)
+}
+
 func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Message) (success bool) {
 	success = true
 	if (evt.Info.Chat == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast) ||
@@ -445,10 +451,10 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 		wrappedEvt.isUndecryptableUpsertSubEvent = true
 		// Dispatch directly as edit instead of the usual upsert, so that the message doesn't
 		// get re-bridged if it was deleted before the resend response was received.
-		return wa.UserLogin.QueueRemoteEvent(&WANowDecryptableMessage{WAMessageEvent: wrappedEvt}).Success
+		return wa.queueRemoteEvent(&WANowDecryptableMessage{WAMessageEvent: wrappedEvt})
 	}
 
-	return wa.UserLogin.QueueRemoteEvent(wrappedEvt).Success
+	return wa.queueRemoteEvent(wrappedEvt)
 }
 
 func makeHDMediaReplacementEdit(message *waE2E.Message, parentKey *waCommon.MessageKey) (*waE2E.ProtocolMessage, bool) {
@@ -491,17 +497,17 @@ func (wa *WhatsAppClient) handleWAUndecryptableMessage(ctx context.Context, evt 
 	if isUnreadableMuseMessage(&evt.Info) && evt.Info.MsgBotInfo.EditType != "" && evt.Info.MsgBotInfo.EditType != types.EditTypeFirst {
 		return true
 	}
-	if evt.Info.Chat == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast {
+	if (evt.Info.Chat == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast) ||
+		(evt.Info.Chat.Server == types.BroadcastServer && evt.Info.IsFromMe) {
 		return true
 	}
-	res := wa.UserLogin.QueueRemoteEvent(&WAUndecryptableMessage{
+	return wa.queueRemoteEvent(&WAUndecryptableMessage{
 		MessageInfoWrapper: &MessageInfoWrapper{
 			Info: evt.Info,
 			wa:   wa,
 		},
 		Type: evt.UnavailableType,
 	})
-	return res.Success
 }
 
 func (wa *WhatsAppClient) handleWAMediaRetry(ctx context.Context, evt *events.MediaRetry) bool {
@@ -679,20 +685,20 @@ func (wa *WhatsAppClient) handleWACallStart(ctx context.Context, group, sender, 
 	if chat.IsEmpty() {
 		chat = sender
 	}
-	return wa.UserLogin.QueueRemoteEvent(&simplevent.Message[string]{
+	return wa.queueRemoteEvent(&simplevent.Message[string]{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventMessage,
 			LogContext:   nil,
 			PortalKey:    wa.makeWAPortalKey(chat),
 			Sender:       wa.makeEventSender(ctx, sender),
-			CreatePortal: true,
+			CreatePortal: !wa.isChatInaccessible(chat),
 			Timestamp:    ts,
 			StreamOrder:  ts.Unix(),
 		},
 		Data:               callType,
 		ID:                 waid.MakeFakeMessageID(chat, sender, "call-"+id),
 		ConvertMessageFunc: convertCallStart,
-	}).Success
+	})
 }
 
 func convertCallStart(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, callType string) (*bridgev2.ConvertedMessage, error) {
@@ -892,11 +898,14 @@ func (wa *WhatsAppClient) handleWAPictureUpdate(ctx context.Context, evt *events
 }
 
 func (wa *WhatsAppClient) handleWAGroupInfoChange(ctx context.Context, evt *events.GroupInfo) bool {
+	if slices.ContainsFunc(evt.Join, wa.IsOwnJID) {
+		wa.inaccessibleChats.Delete(evt.JID.ToNonAD())
+	}
 	eventMeta := simplevent.EventMeta{
 		Type:         bridgev2.RemoteEventChatInfoChange,
 		LogContext:   nil,
 		PortalKey:    wa.makeWAPortalKey(evt.JID),
-		CreatePortal: true,
+		CreatePortal: !slices.ContainsFunc(evt.Leave, wa.IsOwnJID) && !wa.isChatInaccessible(evt.JID),
 		Timestamp:    evt.Timestamp,
 	}
 	if evt.Sender != nil {
@@ -906,14 +915,15 @@ func (wa *WhatsAppClient) handleWAGroupInfoChange(ctx context.Context, evt *even
 		eventMeta.Type = bridgev2.RemoteEventChatDelete
 		return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatDelete{EventMeta: eventMeta}).Success
 	} else {
-		return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
+		return wa.queueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta:      eventMeta,
 			ChatInfoChange: wa.wrapGroupInfoChange(ctx, evt),
-		}).Success
+		})
 	}
 }
 
 func (wa *WhatsAppClient) handleWAJoinedGroup(ctx context.Context, evt *events.JoinedGroup) bool {
+	wa.inaccessibleChats.Delete(evt.JID.ToNonAD())
 	return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
@@ -929,6 +939,7 @@ func (wa *WhatsAppClient) handleWANewsletterJoin(ctx context.Context, evt *event
 	if wa.disableNewsletter {
 		return true
 	}
+	wa.inaccessibleChats.Delete(evt.ID.ToNonAD())
 	return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
