@@ -14,6 +14,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/event"
 
+	"go.mau.fi/mautrix-whatsapp/pkg/msgconv"
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
 )
 
@@ -56,7 +57,7 @@ func (wa *WhatsAppConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilit
 }
 
 func (wa *WhatsAppConnector) GetBridgeInfoVersion() (info, caps int) {
-	return 1, 12
+	return 1, 13
 }
 
 const WAMaxFileSize = 2000 * 1024 * 1024
@@ -71,7 +72,7 @@ func supportedIfFFmpeg() event.CapabilitySupportLevel {
 }
 
 func capID() string {
-	base := "fi.mau.whatsapp.capabilities.2026_11_17"
+	base := "fi.mau.whatsapp.capabilities.2026_12_28"
 	if ffmpeg.Supported() {
 		return base + "+ffmpeg"
 	}
@@ -114,7 +115,7 @@ func initCaps() {
 				},
 				Caption:          event.CapLevelFullySupported,
 				MaxCaptionLength: MaxTextLength,
-				MaxSize:          WAMaxFileSize,
+				MaxSize:          msgconv.MaxImageSize,
 			},
 			event.MsgAudio: {
 				MimeTypes: map[string]event.CapabilitySupportLevel{

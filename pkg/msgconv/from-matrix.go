@@ -724,6 +724,8 @@ func (mc *MessageConverter) getOriginalBridgedSticker(ctx context.Context, info 
 	return mc.GetCachedSticker(ctx, getClient(ctx), strings.TrimPrefix(info.PackURL, StickerPackURLPrefix), fileHash)
 }
 
+const MaxImageSize int64 = 16 * 1024 * 1024
+
 func (mc *MessageConverter) reuploadFileToWhatsApp(
 	ctx context.Context, content *event.MessageEventContent,
 ) (uploaded *whatsmeow.UploadResponse, thumbnail []byte, mime string, retErr error) {
@@ -803,6 +805,11 @@ func (mc *MessageConverter) reuploadFileToWhatsApp(
 				mime = "image/jpeg"
 			default:
 				return fmt.Errorf("%w %s in image message", bridgev2.ErrUnsupportedMediaType, mime)
+			}
+			if stat, err := file.Stat(); err != nil {
+				return fmt.Errorf("failed to stat image file: %w", err)
+			} else if stat.Size() > MaxImageSize {
+				return fmt.Errorf("%w: %.1f MiB is larger than the maximum of %.1f MiB", bridgev2.ErrMediaTooLarge, float64(stat.Size())/1024/1024, float64(MaxImageSize)/1024/1024)
 			}
 		case event.MsgVideo:
 			replFile, err := convertVideoToMP4(ctx, file, mime)
