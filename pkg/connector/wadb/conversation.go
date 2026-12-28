@@ -3,6 +3,7 @@ package wadb
 import (
 	"context"
 	"database/sql"
+	"math"
 	"time"
 
 	"go.mau.fi/util/dbutil"
@@ -34,8 +35,10 @@ type Conversation struct {
 	UnreadCount               *uint32
 }
 
+const MaxHistoryTimestamp = math.MaxInt64 / 1_000_000_000
+
 func parseHistoryTime(ts *uint64) time.Time {
-	if ts == nil || *ts == 0 {
+	if ts == nil || *ts == 0 || *ts > MaxHistoryTimestamp {
 		return time.Time{}
 	}
 	return time.Unix(int64(*ts), 0)
@@ -46,7 +49,10 @@ func NewConversation(loginID networkid.UserLoginID, chatJID, historyChatJID type
 	if conv.Pinned != nil {
 		pinned = ptr.Ptr(*conv.Pinned > 0)
 	}
-	lastMessageTS := parseHistoryTime(conv.LastMsgTimestamp)
+	lastMessageTS := parseHistoryTime(conv.ConversationTimestamp)
+	if lastMessageTS.IsZero() {
+		lastMessageTS = parseHistoryTime(conv.LastMsgTimestamp)
+	}
 	if lastMessageTS.IsZero() {
 		lastMessageTS = mostRecentMessage
 	}
@@ -99,7 +105,7 @@ const (
 			unread_count, history_chat_jid
 		FROM whatsapp_history_sync_conversation
 		WHERE bridge_id=$1 AND user_login_id=$2 AND (synced_login_ts IS NULL OR synced_login_ts < $4)
-		ORDER BY last_message_timestamp DESC
+		ORDER BY last_message_timestamp DESC NULLS LAST
 		LIMIT $3
 	`
 	getConversationByJID = `
