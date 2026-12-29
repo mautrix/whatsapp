@@ -22,6 +22,7 @@ import (
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/exmaps"
 	"go.mau.fi/util/exslices"
+	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/ptr"
 	"go.mau.fi/util/shape"
 	"go.mau.fi/whatsmeow"
@@ -49,7 +50,13 @@ func (wa *WhatsAppClient) historySyncLoop(ctx context.Context) {
 	dispatchTimer := time.NewTimer(wa.Main.Config.HistorySync.DispatchWait)
 
 	var timerPending atomic.Bool
-	if !wa.isNewLogin && wa.UserLogin.Metadata.(*waid.UserLoginMetadata).HistorySyncPortalsNeedCreating {
+	wa.historySyncPortalLock.Lock()
+	needCreating := !wa.isNewLogin && wa.UserLogin.Metadata.(*waid.UserLoginMetadata).HistorySyncPortalsNeedCreating
+	if needCreating {
+		wa.historySyncPortalGen++
+	}
+	wa.historySyncPortalLock.Unlock()
+	if needCreating {
 		dispatchTimer.Reset(5 * time.Second)
 		timerPending.Store(true)
 	} else {
@@ -501,7 +508,118 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 	return nil
 }
 
-const historySyncQueuedTimeout = 10 * time.Minute
+const (
+	historySyncQueuedTimeout        = 10 * time.Minute
+	maxConcurrentHistorySyncPortals = 2
+)
+
+type historySyncChatResync struct {
+	*simplevent.ChatResync
+	postHandle func(context.Context, *bridgev2.Portal, bridgev2.EventHandlingResult)
+	finalize   func(context.Context, *bridgev2.Portal, bridgev2.EventHandlingResult)
+}
+
+func (evt *historySyncChatResync) PostHandleWithResult(ctx context.Context, portal *bridgev2.Portal, res bridgev2.EventHandlingResult) bridgev2.EventHandlingResult {
+	if evt.postHandle != nil {
+		evt.postHandle(ctx, portal, res)
+	}
+	return res
+}
+
+func (evt *historySyncChatResync) Finalize(ctx context.Context, portal *bridgev2.Portal, res bridgev2.EventHandlingResult) {
+	if evt.finalize != nil {
+		evt.finalize(ctx, portal, res)
+	}
+}
+
+func isPermanentHistorySyncCreateError(err error) bool {
+	return errors.Is(err, mautrix.MForbidden) ||
+		errors.Is(err, mautrix.MNotFound) ||
+		errors.Is(err, mautrix.MBadJSON) ||
+		errors.Is(err, mautrix.MInvalidParam) ||
+		errors.Is(err, mautrix.MBadState)
+}
+
+func (wa *WhatsAppClient) queueHistorySyncPortal(
+	ctx context.Context,
+	conv *wadb.Conversation,
+	wrappedInfo *bridgev2.ChatInfo,
+	loginTS jsontime.Unix,
+	wg *sync.WaitGroup,
+) (bool, error) {
+	if err := wa.historySyncPortalSem.Acquire(ctx, 1); err != nil {
+		return false, err
+	}
+	queuedAt := time.Now()
+	var finishOnce sync.Once
+	var postHandled atomic.Bool
+	finish := func(retry bool) {
+		finishOnce.Do(func() {
+			defer wa.historySyncPortalSem.Release(1)
+			wa.historySyncPortalLock.Lock()
+			if cur, ok := wa.historySyncQueued.Get(conv.ChatJID); ok && cur.Equal(queuedAt) {
+				wa.historySyncQueued.Delete(conv.ChatJID)
+			}
+			if retry {
+				wa.historySyncPortalGen++
+			}
+			wa.historySyncPortalLock.Unlock()
+			wg.Done()
+		})
+	}
+	queued := false
+	defer func() {
+		if !queued {
+			finish(true)
+		}
+	}()
+	wa.historySyncPortalLock.Lock()
+	wa.historySyncQueued.Set(conv.ChatJID, queuedAt)
+	wa.historySyncPortalLock.Unlock()
+	res := wa.UserLogin.QueueRemoteEvent(&historySyncChatResync{
+		ChatResync: &simplevent.ChatResync{
+			EventMeta: simplevent.EventMeta{
+				Type: bridgev2.RemoteEventChatResync,
+				LogContext: func(c zerolog.Context) zerolog.Context {
+					return c.
+						Stringer("chat_jid", conv.ChatJID).
+						Time("latest_message_ts", conv.LastMessageTimestamp)
+				},
+				PortalKey:    wa.makeWAPortalKey(conv.ChatJID),
+				CreatePortal: true,
+			},
+			ChatInfo:        wrappedInfo,
+			LatestMessageTS: conv.LastMessageTimestamp,
+		},
+		postHandle: func(ctx context.Context, portal *bridgev2.Portal, res bridgev2.EventHandlingResult) {
+			postHandled.Store(true)
+			retry := true
+			defer func() {
+				finish(retry)
+			}()
+			if res.Success && !res.Ignored && portal.MXID != "" {
+				if err := wa.Main.DB.Conversation.MarkSynced(ctx, wa.UserLogin.ID, conv.ChatJID, loginTS); err != nil {
+					zerolog.Ctx(ctx).Err(err).Msg("Failed to mark conversation as bridged")
+					return
+				}
+				retry = false
+				return
+			}
+			retry = !res.Success && !isPermanentHistorySyncCreateError(res.Error)
+		},
+		finalize: func(ctx context.Context, portal *bridgev2.Portal, res bridgev2.EventHandlingResult) {
+			finish(!res.Success && !res.Ignored && !isPermanentHistorySyncCreateError(res.Error))
+		},
+	})
+	queued = res.Queued
+	if !res.Queued {
+		finish(!res.Success && !isPermanentHistorySyncCreateError(res.Error))
+	}
+	if !res.Success && (!postHandled.Load() || ctx.Err() != nil || wa.Main.Bridge.BackgroundCtx.Err() != nil) {
+		return false, nil
+	}
+	return true, nil
+}
 
 func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 	log := wa.UserLogin.Log.With().
@@ -592,52 +710,33 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 			wg.Done()
 			continue
 		}
-		wa.historySyncQueued.Set(conv.ChatJID, time.Now())
-		res := wa.UserLogin.QueueRemoteEvent(&simplevent.ChatResync{
-			EventMeta: simplevent.EventMeta{
-				Type: bridgev2.RemoteEventChatResync,
-				LogContext: func(c zerolog.Context) zerolog.Context {
-					return c.
-						Stringer("chat_jid", conv.ChatJID).
-						Time("latest_message_ts", conv.LastMessageTimestamp)
-				},
-				PortalKey:    wa.makeWAPortalKey(conv.ChatJID),
-				CreatePortal: true,
-				PostHandleFunc: func(ctx context.Context, portal *bridgev2.Portal) {
-					err := wa.Main.DB.Conversation.MarkSynced(ctx, wa.UserLogin.ID, conv.ChatJID, loginTS)
-					if err != nil {
-						zerolog.Ctx(ctx).Err(err).Msg("Failed to mark conversation as bridged")
-					}
-					wa.historySyncQueued.Delete(conv.ChatJID)
-					wg.Done()
-				},
-			},
-			ChatInfo:        wrappedInfo,
-			LatestMessageTS: conv.LastMessageTimestamp,
-		})
-		if !res.Success {
-			wa.historySyncQueued.Delete(conv.ChatJID)
+		ok, err := wa.queueHistorySyncPortal(ctx, conv, wrappedInfo, loginTS, &wg)
+		if err != nil {
+			log.Warn().Err(err).Msg("Context cancelled, stopping history sync portal creation")
+			return
+		} else if !ok {
 			log.Debug().Msg("Cancelling history sync portal creation loop")
 			return
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	log.Info().Int("conversation_count", len(conversations)).Msg("Finished creating portals from history sync")
 	wa.historySyncPortalLock.Lock()
-	wa.historySyncPassGen = gen
+	if gen > wa.historySyncPassGen {
+		wa.historySyncPassGen = gen
+	}
 	wa.historySyncPortalLock.Unlock()
 	go func() {
 		wg.Wait()
-		if wa.historySyncQueued.Len() > 0 {
-			return
-		}
 		wa.historySyncPortalLock.Lock()
 		defer wa.historySyncPortalLock.Unlock()
-		if wa.historySyncPortalGen != wa.historySyncPassGen {
+		if wa.historySyncQueued.Len() > 0 || wa.historySyncPortalGen != wa.historySyncPassGen {
 			return
 		}
 		wa.UserLogin.Metadata.(*waid.UserLoginMetadata).HistorySyncPortalsNeedCreating = false
-		err = wa.UserLogin.Save(ctx)
-		if err != nil {
+		if err := wa.UserLogin.Save(ctx); err != nil {
 			log.Err(err).Msg("Failed to save user login history sync portals created flag")
 		}
 		log.Info().Msg("Finished processing all history sync chat resync events")

@@ -54,6 +54,7 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 		resyncQueue:               make(map[types.JID]resyncQueueItem),
 		directMediaRetries:        make(map[networkid.MessageID]*directMediaRetry),
 		mediaRetryLock:            semaphore.NewWeighted(wa.Config.HistorySync.MediaRequests.MaxAsyncHandle),
+		historySyncPortalSem:      semaphore.NewWeighted(maxConcurrentHistorySyncPortals),
 		pushNamesSynced:           exsync.NewEvent(),
 		appStateFullSyncAttempted: make(map[appstate.WAPatchName]time.Time),
 		previousOwnLIDs:           exsync.NewSetWithItems(login.Metadata.(*waid.UserLoginMetadata).PreviousOwnLIDs),
@@ -126,6 +127,7 @@ type WhatsAppClient struct {
 	directMediaLock       sync.Mutex
 	avatarLock            exsync.KeyedMutex[types.JID]
 	mediaRetryLock        *semaphore.Weighted
+	historySyncPortalSem  *semaphore.Weighted
 	offlineSyncWaiter     atomic.Pointer[chan error]
 	isNewLogin            bool
 	pushNamesSynced       *exsync.Event
