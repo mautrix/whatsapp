@@ -608,7 +608,6 @@ func (wa *WhatsAppClient) queueHistorySyncPortal(
 			retry = !res.Success && !isPermanentHistorySyncCreateError(res.Error)
 		},
 		finalize: func(ctx context.Context, portal *bridgev2.Portal, res bridgev2.EventHandlingResult) {
-			postHandled.Store(true)
 			finish(!res.Success && !res.Ignored && !isPermanentHistorySyncCreateError(res.Error))
 		},
 	})
