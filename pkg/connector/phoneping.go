@@ -107,25 +107,20 @@ func (wa *WhatsAppClient) phoneSeen(ts time.Time) {
 	log := wa.UserLogin.Log.With().Str("action", "phone seen").Time("seen_at", ts).Logger()
 	ctx := log.WithContext(context.Background())
 	meta := wa.UserLogin.Metadata.(*waid.UserLoginMetadata)
-	if meta.PhoneLastSeen.Add(1 * time.Hour).After(ts) {
-		// The last seen timestamp isn't going to be perfectly accurate in any case,
-		// so don't spam the database with an update every time there's an event.
-		return
+	save := !meta.PhoneLastSeen.Add(1 * time.Hour).After(ts)
+	if save {
+		meta.PhoneLastSeen = jsontime.U(ts)
 	}
-	hadBeenSeen := wa.PhoneRecentlySeen(false)
-	meta.PhoneLastSeen = jsontime.U(ts)
-	if !hadBeenSeen {
-		isConnected := wa.IsLoggedIn() && wa.Client.IsConnected()
-		prevStateError := wa.UserLogin.BridgeState.GetPrev().Error
-		if prevStateError == WAPhoneOffline && isConnected {
+	if wa.PhoneRecentlySeen(false) && wa.UserLogin.BridgeState.GetPrevUnsent().Error == WAPhoneOffline {
+		if wa.IsLoggedIn() && wa.Client.IsConnected() {
 			log.Debug().Msg("Saw phone after current bridge state said it has been offline, switching state back to connected")
 			wa.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
 		} else {
-			log.Debug().
-				Bool("is_connected", isConnected).
-				Str("prev_error", string(prevStateError)).
-				Msg("Saw phone after current bridge state said it has been offline, not sending new bridge state")
+			log.Debug().Msg("Saw phone after current bridge state said it has been offline, but client is not connected")
 		}
+	}
+	if !save {
+		return
 	}
 	go func() {
 		err := wa.UserLogin.Save(ctx)

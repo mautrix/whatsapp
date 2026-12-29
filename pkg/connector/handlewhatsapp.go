@@ -235,7 +235,7 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 	case *events.Disconnected:
 		// Don't send the normal transient disconnect state if we're already in a different transient disconnect state.
 		// TODO remove this if/when the phone offline state is moved to a sub-state of CONNECTED
-		if wa.UserLogin.BridgeState.GetPrev().Error != WAPhoneOffline && wa.PhoneRecentlySeen(false) {
+		if wa.UserLogin.BridgeState.GetPrevUnsent().Error != WAPhoneOffline && wa.PhoneRecentlySeen(false) {
 			wa.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateTransientDisconnect, Error: WADisconnected})
 		}
 		wa.notifyOfflineSyncWaiter(fmt.Errorf("disconnected"))
@@ -319,6 +319,9 @@ func (wa *WhatsAppClient) ensureAltJIDs(ctx context.Context, info *types.Message
 
 func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Message) (success bool) {
 	success = true
+	if evt.Info.IsFromMe && evt.Info.Sender.Device == 0 {
+		wa.phoneSeen(evt.Info.Timestamp)
+	}
 	if (evt.Info.Chat == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast) ||
 		(evt.Info.Chat.Server == types.NewsletterServer && wa.disableNewsletter) ||
 		(evt.Info.Chat.Server == types.BroadcastServer && evt.Info.IsFromMe) {
@@ -476,6 +479,9 @@ func isUnreadableMuseMessage(info *types.MessageInfo) bool {
 }
 
 func (wa *WhatsAppClient) handleWAUndecryptableMessage(ctx context.Context, evt *events.UndecryptableMessage) bool {
+	if evt.Info.IsFromMe && evt.Info.Sender.Device == 0 {
+		wa.phoneSeen(evt.Info.Timestamp)
+	}
 	if !wa.ensureAltJIDs(ctx, &evt.Info.MessageSource, true) {
 		return false
 	}
