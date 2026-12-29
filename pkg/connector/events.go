@@ -220,7 +220,7 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 				previouslyConvertedPart = &bridgev2.ConvertedMessagePart{
 					ID:         existing[0].PartID,
 					Type:       editedEvent.Type,
-					Content:    editedEvent.Content.AsMessage(),
+					Content:    cloneMessageContent(editedEvent.Content.AsMessage()),
 					Extra:      copiedExtra,
 					DBMetadata: meta,
 				}
@@ -240,9 +240,21 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		editTargetID = parsedTarget.ID
 	}
 	ctx = context.WithValue(ctx, msgconv.ContextKeyEditTargetID, editTargetID)
+	toMatrixPrevPart := previouslyConvertedPart
+	if evt.dontRenderEdited {
+		toMatrixPrevPart = nil
+	}
 	cm := evt.wa.Main.MsgConv.ToMatrix(
-		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &info, evt.isViewOnce(), false, previouslyConvertedPart,
+		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &info, evt.isViewOnce(), false, toMatrixPrevPart,
 	)
+	if evt.dontRenderEdited && !evt.isUndecryptableUpsertSubEvent {
+		if len(cm.Parts) == 0 || cm.Parts[0].Content == nil || !cm.Parts[0].Content.MsgType.IsMedia() {
+			return nil, fmt.Errorf("%w: HD media replacement did not produce media", bridgev2.ErrIgnoringRemoteEvent)
+		}
+		if previouslyConvertedPart != nil && previouslyConvertedPart.Content != nil && previouslyConvertedPart.Content.MsgType.IsMedia() {
+			mergeHDMediaReplacement(previouslyConvertedPart, cm.Parts[0])
+		}
+	}
 	evt.addMuseProfile(portal, cm)
 	if !evt.isUndecryptableUpsertSubEvent && existing[0].Metadata.(*waid.MessageMetadata).FromHistoryBundle {
 		err := evt.wa.addHistoryBundleProfile(ctx, evt.MessageInfoWrapper.GetSender().Sender, cm)
@@ -278,6 +290,48 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		}
 	}
 	return edit, nil
+}
+
+func mergeHDMediaReplacement(previous, replacement *bridgev2.ConvertedMessagePart) {
+	prevContent := previous.Content
+	forwarded := prevContent.MSC4553Forwarded != nil && prevContent.MSC4553Forwarded.Content != nil
+	if forwarded {
+		prevContent = prevContent.MSC4553Forwarded.Content
+	}
+	replContent := replacement.Content
+	if replContent.MSC4553Forwarded != nil && replContent.MSC4553Forwarded.Content != nil {
+		replContent = replContent.MSC4553Forwarded.Content
+	}
+	prevContent.MsgType = replContent.MsgType
+	prevContent.URL = replContent.URL
+	prevContent.File = replContent.File
+	prevContent.Info = replContent.Info
+	if replContent.FileName != "" {
+		if prevContent.FileName == "" || prevContent.Body == prevContent.FileName {
+			prevContent.Body = replContent.FileName
+			prevContent.FileName = replContent.FileName
+		} else if prevContent.Body != replContent.FileName {
+			prevContent.FileName = replContent.FileName
+		}
+	}
+	if forwarded {
+		replacement.Content = previous.Content.MSC4553Forwarded.WrapInContent()
+	} else {
+		replacement.Content = prevContent
+	}
+	for _, key := range []string{
+		"page.codeberg.everypizza.msc4193.spoiler",
+		"town.robin.msc3725.content_warning",
+	} {
+		if val, ok := previous.Extra[key]; ok {
+			if replacement.Extra == nil {
+				replacement.Extra = make(map[string]any)
+			}
+			if _, exists := replacement.Extra[key]; !exists {
+				replacement.Extra[key] = val
+			}
+		}
+	}
 }
 
 func (evt *WAMessageEvent) GetSender() bridgev2.EventSender {

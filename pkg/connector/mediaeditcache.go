@@ -18,12 +18,17 @@ package connector
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
+	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/mautrix-whatsapp/pkg/waid"
 )
 
 type MediaEditCacheKey struct {
@@ -52,8 +57,41 @@ func (wa *WhatsAppConnector) mediaEditCacheExpireLoop(ctx context.Context) {
 	}
 }
 
+func cloneMessageContent(content *event.MessageEventContent) *event.MessageEventContent {
+	if content == nil {
+		return nil
+	}
+	cloned := ptr.Clone(content)
+	cloned.NewContent = nil
+	cloned.RelatesTo = nil
+	if cloned.Mentions != nil {
+		cloned.Mentions = &event.Mentions{
+			UserIDs: slices.Clone(cloned.Mentions.UserIDs),
+			Room:    cloned.Mentions.Room,
+		}
+	}
+	if cloned.MSC4553Forwarded != nil {
+		cloned.MSC4553Forwarded = ptr.Clone(cloned.MSC4553Forwarded)
+		cloned.MSC4553Forwarded.Content = cloneMessageContent(cloned.MSC4553Forwarded.Content)
+	}
+	return cloned
+}
+
+func cloneConvertedMessagePart(part *bridgev2.ConvertedMessagePart) *bridgev2.ConvertedMessagePart {
+	if part == nil {
+		return nil
+	}
+	cloned := ptr.Clone(part)
+	cloned.Content = cloneMessageContent(part.Content)
+	cloned.Extra = maps.Clone(part.Extra)
+	if meta, ok := part.DBMetadata.(*waid.MessageMetadata); ok && meta != nil {
+		cloned.DBMetadata = ptr.Clone(meta)
+	}
+	return cloned
+}
+
 func (wa *WhatsAppConnector) AddMediaEditCache(portal *bridgev2.Portal, messageID networkid.MessageID, converted *bridgev2.ConvertedMessagePart) {
-	if converted.Type != event.EventSticker && !converted.Content.MsgType.IsMedia() {
+	if converted == nil || converted.Content == nil || (converted.Type != event.EventSticker && !converted.Content.MsgType.IsMedia()) {
 		return
 	}
 	wa.mediaEditCacheLock.Lock()
@@ -62,7 +100,7 @@ func (wa *WhatsAppConnector) AddMediaEditCache(portal *bridgev2.Portal, messageI
 		MessageID:  messageID,
 		PortalMXID: portal.MXID,
 	}] = MediaEditCacheValue{
-		Part:   converted,
+		Part:   cloneConvertedMessagePart(converted),
 		Expiry: time.Now().Add(EditMaxAge + 5*time.Minute),
 	}
 }
@@ -77,7 +115,7 @@ func (wa *WhatsAppConnector) GetMediaEditCache(portal *bridgev2.Portal, messageI
 	if !ok || time.Until(value.Expiry) < 0 {
 		return nil
 	}
-	return value.Part
+	return cloneConvertedMessagePart(value.Part)
 }
 
 func (wa *WhatsAppConnector) expireMediaEditCache() {
