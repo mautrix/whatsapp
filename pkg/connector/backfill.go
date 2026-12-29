@@ -1171,7 +1171,15 @@ func isHistoryHDChild(evt *events.Message) bool {
 		child.GetImageMessage().GetContextInfo().GetPairedMediaType(),
 		child.GetVideoMessage().GetContextInfo().GetPairedMediaType(),
 	)
-	return pairedType == waE2E.ContextInfo_HD_IMAGE_CHILD || pairedType == waE2E.ContextInfo_HD_VIDEO_CHILD
+	switch pairedType {
+	case waE2E.ContextInfo_HD_IMAGE_CHILD,
+		waE2E.ContextInfo_HD_VIDEO_CHILD,
+		waE2E.ContextInfo_HEVC_VIDEO_CHILD,
+		waE2E.ContextInfo_AV1_VIDEO_CHILD:
+		return true
+	default:
+		return false
+	}
 }
 
 type historyBundle struct {
