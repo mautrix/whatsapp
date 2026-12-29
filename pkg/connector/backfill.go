@@ -501,7 +501,50 @@ func (wa *WhatsAppClient) handleWAHistorySync(
 	return nil
 }
 
-const historySyncQueuedTimeout = 10 * time.Minute
+const (
+	historySyncQueuedTimeout        = 10 * time.Minute
+	maxConcurrentHistorySyncPortals = 4
+	historySyncPortalSlotTimeout    = 5 * time.Minute
+)
+
+func acquireHistorySyncPortalSlot(ctx context.Context, sem chan struct{}) (func(), bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	select {
+	case <-ctx.Done():
+		return nil, false
+	case sem <- struct{}{}:
+	}
+	if ctx.Err() != nil {
+		<-sem
+		return nil, false
+	}
+	var once sync.Once
+	var mu sync.Mutex
+	var timer *time.Timer
+	var stopCancel func() bool
+	release := func() {
+		once.Do(func() {
+			mu.Lock()
+			t, stop := timer, stopCancel
+			timer, stopCancel = nil, nil
+			mu.Unlock()
+			if t != nil {
+				t.Stop()
+			}
+			if stop != nil {
+				stop()
+			}
+			<-sem
+		})
+	}
+	mu.Lock()
+	timer = time.AfterFunc(historySyncPortalSlotTimeout, release)
+	stopCancel = context.AfterFunc(ctx, release)
+	mu.Unlock()
+	return release, true
+}
 
 func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 	log := wa.UserLogin.Log.With().
@@ -531,6 +574,7 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 		Int64("login_timestamp", loginTS.Unix()).
 		Msg("Creating portals from history sync")
 	rateLimitErrors := 0
+	sem := make(chan struct{}, maxConcurrentHistorySyncPortals)
 	var wg sync.WaitGroup
 	wg.Add(len(conversations))
 	for i := 0; i < len(conversations); i++ {
@@ -542,6 +586,7 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 			return
 		}
 		conv := conversations[i]
+		portalKey := wa.makeWAPortalKey(conv.ChatJID)
 		if conv.ChatJID == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast {
 			wg.Done()
 			continue
@@ -552,6 +597,12 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 		} else if queuedAt, ok := wa.historySyncQueued.Get(conv.ChatJID); ok && time.Since(queuedAt) < historySyncQueuedTimeout {
 			wg.Done()
 			continue
+		} else if !wa.Main.Bridge.Config.PortalCreateFilter.ShouldAllow(wa.UserLogin.ID, portalKey) {
+			existing, err := wa.Main.Bridge.GetExistingPortalByKey(ctx, portalKey)
+			if err == nil && (existing == nil || existing.MXID == "") {
+				wg.Done()
+				continue
+			}
 		}
 		// TODO can the chat info fetch be avoided entirely?
 		select {
@@ -592,6 +643,12 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 			wg.Done()
 			continue
 		}
+		releaseSlot, ok := acquireHistorySyncPortalSlot(ctx, sem)
+		if !ok {
+			log.Warn().Err(ctx.Err()).Msg("Context cancelled, stopping history sync portal creation")
+			return
+		}
+		var postHandled atomic.Bool
 		wa.historySyncQueued.Set(conv.ChatJID, time.Now())
 		res := wa.UserLogin.QueueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
@@ -601,9 +658,11 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 						Stringer("chat_jid", conv.ChatJID).
 						Time("latest_message_ts", conv.LastMessageTimestamp)
 				},
-				PortalKey:    wa.makeWAPortalKey(conv.ChatJID),
+				PortalKey:    portalKey,
 				CreatePortal: true,
 				PostHandleFunc: func(ctx context.Context, portal *bridgev2.Portal) {
+					postHandled.Store(true)
+					defer releaseSlot()
 					err := wa.Main.DB.Conversation.MarkSynced(ctx, wa.UserLogin.ID, conv.ChatJID, loginTS)
 					if err != nil {
 						zerolog.Ctx(ctx).Err(err).Msg("Failed to mark conversation as bridged")
@@ -615,7 +674,15 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 			ChatInfo:        wrappedInfo,
 			LatestMessageTS: conv.LastMessageTimestamp,
 		})
+		if !res.Queued {
+			releaseSlot()
+			if !postHandled.Load() {
+				wa.historySyncQueued.Delete(conv.ChatJID)
+				wg.Done()
+			}
+		}
 		if !res.Success {
+			releaseSlot()
 			wa.historySyncQueued.Delete(conv.ChatJID)
 			log.Debug().Msg("Cancelling history sync portal creation loop")
 			return
