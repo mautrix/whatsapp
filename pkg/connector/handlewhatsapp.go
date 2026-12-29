@@ -442,6 +442,7 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 			Msg("Received placeholder resend response")
 		wa.trackUndecryptableResolved(evt)
 		wrappedEvt.Info.Chat = wa.maybeConvertJIDToLID(ctx, wrappedEvt.Info.Chat)
+		wa.normalizeOwnSender(&wrappedEvt.Info.MessageSource)
 		wrappedEvt.isUndecryptableUpsertSubEvent = true
 		// Dispatch directly as edit instead of the usual upsert, so that the message doesn't
 		// get re-bridged if it was deleted before the resend response was received.
