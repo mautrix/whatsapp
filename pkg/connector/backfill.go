@@ -599,7 +599,11 @@ func (wa *WhatsAppClient) createPortalsFromHistorySync(ctx context.Context) {
 			continue
 		} else if !wa.Main.Bridge.Config.PortalCreateFilter.ShouldAllow(wa.UserLogin.ID, portalKey) {
 			existing, err := wa.Main.Bridge.GetExistingPortalByKey(ctx, portalKey)
-			if err == nil && (existing == nil || existing.MXID == "") {
+			if err != nil {
+				log.Err(err).Stringer("chat_jid", conv.ChatJID).Msg("Failed to check existing portal for create filter")
+				wg.Done()
+				continue
+			} else if existing == nil || existing.MXID == "" {
 				wg.Done()
 				continue
 			}
