@@ -56,7 +56,6 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 		mediaRetryLock:            semaphore.NewWeighted(wa.Config.HistorySync.MediaRequests.MaxAsyncHandle),
 		pushNamesSynced:           exsync.NewEvent(),
 		appStateFullSyncAttempted: make(map[appstate.WAPatchName]time.Time),
-		previousOwnLIDs:           exsync.NewSetWithItems(login.Metadata.(*waid.UserLoginMetadata).PreviousOwnLIDs),
 
 		onDemandHistorySyncRequests: make(map[types.JID]onDemandHistorySyncRequest),
 
@@ -151,9 +150,6 @@ type WhatsAppClient struct {
 	onDemandHistorySyncFailures      int
 	onDemandHistorySyncFirstFailure  time.Time
 	onDemandHistorySyncDisabledUntil time.Time
-
-	previousOwnLIDs     *exsync.Set[types.JID]
-	previousOwnLIDsLock sync.Mutex
 }
 
 var (
@@ -222,25 +218,23 @@ func (wa *WhatsAppClient) IsThisUser(_ context.Context, userID networkid.UserID)
 
 func (wa *WhatsAppClient) IsOwnJID(jid types.JID) bool {
 	return (jid.Server == types.DefaultUserServer && jid.User == wa.JID.User) ||
-		(jid.Server == types.HiddenUserServer && jid.User == wa.GetLID().User) ||
-		wa.previousOwnLIDs.Has(jid.ToNonAD())
+		(jid.Server == types.HiddenUserServer && jid.User == wa.GetLID().User)
 }
 
-func (wa *WhatsAppClient) addPreviousOwnLID(ctx context.Context, jid types.JID) {
-	if jid.Server != types.HiddenUserServer || wa.IsOwnJID(jid) {
+func (wa *WhatsAppClient) normalizeOwnSender(source *types.MessageSource) {
+	if !source.IsFromMe || wa.IsOwnJID(source.Sender) {
 		return
 	}
-	jid = jid.ToNonAD()
-	wa.previousOwnLIDsLock.Lock()
-	defer wa.previousOwnLIDsLock.Unlock()
-	if !wa.previousOwnLIDs.Add(jid) {
-		return
+	if source.Sender.Server == types.HiddenUserServer || source.Chat.Server == types.HiddenUserServer {
+		if lid := wa.GetLID().ToNonAD(); !lid.IsEmpty() {
+			source.Sender = lid
+			source.SenderAlt = types.EmptyJID
+			return
+		}
 	}
-	zerolog.Ctx(ctx).Info().Stringer("lid", jid).Msg("Found previous own LID in history sync")
-	wa.UserLogin.Metadata.(*waid.UserLoginMetadata).PreviousOwnLIDs = wa.previousOwnLIDs.AsList()
-	err := wa.UserLogin.Save(ctx)
-	if err != nil {
-		zerolog.Ctx(ctx).Err(err).Msg("Failed to save user login after adding previous own LID")
+	if ownJID := wa.JID.ToNonAD(); !ownJID.IsEmpty() {
+		source.Sender = ownJID
+		source.SenderAlt = wa.GetLID().ToNonAD()
 	}
 }
 
