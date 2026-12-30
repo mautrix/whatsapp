@@ -69,8 +69,8 @@ func (mc *MessageConverter) convertURLPreviewToBeeper(ctx context.Context, msg *
 		thumbnailData = msg.JPEGThumbnail
 	}
 	if thumbnailData != nil {
-		output.ImageHeight = event.IntOrString(msg.GetThumbnailHeight())
-		output.ImageWidth = event.IntOrString(msg.GetThumbnailWidth())
+		output.ImageHeight = event.IntOrString(sanitizeFileInfoInt(uint64(msg.GetThumbnailHeight())))
+		output.ImageWidth = event.IntOrString(sanitizeFileInfoInt(uint64(msg.GetThumbnailWidth())))
 		if output.ImageHeight == 0 || output.ImageWidth == 0 {
 			cfg, _, err := image.DecodeConfig(bytes.NewReader(thumbnailData))
 			if err == nil {

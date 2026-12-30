@@ -149,9 +149,9 @@ func (mc *MessageConverter) DownloadImagePack(ctx context.Context, userLoginID n
 				Body: body,
 				Info: &event.FileInfo{
 					MimeType: sticker.MimeType,
-					Width:    sticker.Width,
-					Height:   sticker.Height,
-					Size:     int(sticker.FileSize),
+					Width:    sanitizeFileInfoInt(uint64(sticker.Width)),
+					Height:   sanitizeFileInfoInt(uint64(sticker.Height)),
+					Size:     sanitizeFileInfoInt(uint64(sticker.FileSize)),
 					BridgedSticker: &event.BridgedSticker{
 						Network: StickerSourceID,
 						ID:      base64.StdEncoding.EncodeToString(sticker.FileHash),
@@ -179,6 +179,11 @@ func (mc *MessageConverter) DownloadImagePack(ctx context.Context, userLoginID n
 			err = json.Unmarshal([]byte(cached), &packed)
 			if err != nil {
 				return nil, fmt.Errorf("failed to unmarshal cached sticker data: %w", err)
+			}
+			if packed != nil && packed.Info != nil {
+				packed.Info.Width = sanitizeFileInfoInt(uint64(packed.Info.Width))
+				packed.Info.Height = sanitizeFileInfoInt(uint64(packed.Info.Height))
+				packed.Info.Size = sanitizeFileInfoInt(uint64(packed.Info.Size))
 			}
 		} else {
 			err = mc.reuploadWhatsAppAttachment(ctx, sticker, part)
