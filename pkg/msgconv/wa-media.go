@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -87,7 +88,7 @@ func (mc *MessageConverter) convertMediaMessage(
 	}
 	mediaKeys := &FailedMediaKeys{
 		Key:       msg.GetMediaKey(),
-		Length:    msg.GetFileLength(),
+		Length:    uint64(preparedMedia.Info.Size),
 		Type:      whatsmeow.GetMediaType(msg),
 		SHA256:    msg.GetFileSHA256(),
 		EncSHA256: msg.GetFileEncSHA256(),
@@ -280,6 +281,13 @@ func fixStickerDimensions(info *event.FileInfo) {
 	}
 }
 
+func sanitizeFileInfoInt(val uint64) int {
+	if val > math.MaxInt32 {
+		return 0
+	}
+	return int(val)
+}
+
 func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 	extraInfo := map[string]any{}
 	data := &PreparedMedia{
@@ -292,18 +300,18 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 		},
 	}
 	if durationMsg, ok := rawMsg.(MediaMessageWithDuration); ok {
-		data.Info.Duration = int(durationMsg.GetSeconds() * 1000)
+		data.Info.Duration = sanitizeFileInfoInt(uint64(durationMsg.GetSeconds()) * 1000)
 	}
 	if dimensionMsg, ok := rawMsg.(MediaMessageWithDimensions); ok {
-		data.Info.Width = int(dimensionMsg.GetWidth())
-		data.Info.Height = int(dimensionMsg.GetHeight())
+		data.Info.Width = sanitizeFileInfoInt(uint64(dimensionMsg.GetWidth()))
+		data.Info.Height = sanitizeFileInfoInt(uint64(dimensionMsg.GetHeight()))
 	}
 	if captionMsg, ok := rawMsg.(MediaMessageWithCaption); ok && captionMsg.GetCaption() != "" {
 		data.Body = captionMsg.GetCaption()
 	} else {
 		data.Body = data.FileName
 	}
-	data.Info.Size = int(rawMsg.GetFileLength())
+	data.Info.Size = sanitizeFileInfoInt(rawMsg.GetFileLength())
 	data.Info.MimeType = rawMsg.GetMimetype()
 	data.ContextInfo = rawMsg.GetContextInfo()
 
@@ -317,7 +325,7 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 	case *waE2E.AudioMessage:
 		data.MsgType = event.MsgAudio
 		data.MSC1767Audio = &event.MSC1767Audio{
-			Duration: int(msg.GetSeconds() * 1000),
+			Duration: data.Info.Duration,
 			Waveform: exslices.CastFunc(msg.Waveform, func(from byte) int { return int(from) }),
 		}
 		data.FileName = "audio" + exmime.ExtensionFromMimetype(msg.GetMimetype())
@@ -396,18 +404,24 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 	}
 	var thumbnailData []byte
 	var thumbnailInfo *event.FileInfo
-	if part.Info.Size > uploadFileThreshold {
+	if part.Info.Size > uploadFileThreshold || (part.Type != event.EventSticker && part.Info.Size <= 0) {
 		var err error
 		part.URL, part.File, err = intent.UploadMediaStream(ctx, roomID, -1, true, func(file io.Writer) (*bridgev2.FileStreamResult, error) {
-			err := client.DownloadToFile(ctx, message, file.(*os.File))
+			osFile := file.(*os.File)
+			err := client.DownloadToFile(ctx, message, osFile)
 			if errors.Is(err, whatsmeow.ErrInvalidMediaSHA256) {
 				zerolog.Ctx(ctx).Warn().Err(err).Msg("Mismatching media checksums in message. Ignoring because WhatsApp seems to ignore them too")
 			} else if err != nil {
 				return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
 			}
+			stat, err := osFile.Stat()
+			if err != nil {
+				return nil, fmt.Errorf("failed to stat downloaded file: %w", err)
+			}
+			part.Info.Size = sanitizeFileInfoInt(uint64(stat.Size()))
 			if part.Info.MimeType == "" {
 				header := make([]byte, 512)
-				n, _ := file.(*os.File).ReadAt(header, 0)
+				n, _ := osFile.ReadAt(header, 0)
 				part.Info.MimeType = http.DetectContentType(header[:n])
 			}
 			part.FillFileName()
