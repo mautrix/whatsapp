@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -87,7 +88,7 @@ func (mc *MessageConverter) convertMediaMessage(
 	}
 	mediaKeys := &FailedMediaKeys{
 		Key:       msg.GetMediaKey(),
-		Length:    msg.GetFileLength(),
+		Length:    sanitizeFileLength(msg.GetFileLength()),
 		Type:      whatsmeow.GetMediaType(msg),
 		SHA256:    msg.GetFileSHA256(),
 		EncSHA256: msg.GetFileEncSHA256(),
@@ -280,6 +281,15 @@ func fixStickerDimensions(info *event.FileInfo) {
 	}
 }
 
+const maxSafeCanonicalJSONInt = (1 << 53) - 1
+
+func sanitizeFileLength(length uint64) uint64 {
+	if length > maxSafeCanonicalJSONInt || length > math.MaxInt {
+		return 0
+	}
+	return length
+}
+
 func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 	extraInfo := map[string]any{}
 	data := &PreparedMedia{
@@ -303,7 +313,7 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 	} else {
 		data.Body = data.FileName
 	}
-	data.Info.Size = int(rawMsg.GetFileLength())
+	data.Info.Size = int(sanitizeFileLength(rawMsg.GetFileLength()))
 	data.Info.MimeType = rawMsg.GetMimetype()
 	data.ContextInfo = rawMsg.GetContextInfo()
 
