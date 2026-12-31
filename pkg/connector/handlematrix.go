@@ -741,6 +741,9 @@ func (wa *WhatsAppClient) HandleMatrixBlockUser(ctx context.Context, msg *bridge
 	if err != nil {
 		return err
 	}
+	if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer {
+		return bridgev2.WrapErrorInStatus(errors.New("blocking this chat is not supported on WhatsApp")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported).WithStatus(event.MessageStatusFail)
+	}
 	if msg.Content.ReportSpam {
 		return bridgev2.WrapErrorInStatus(errors.New("reporting spam is not supported on WhatsApp")).WithIsCertain(true).WithErrorAsMessage().WithErrorReason(event.MessageStatusUnsupported).WithStatus(event.MessageStatusFail)
 	}
