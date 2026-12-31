@@ -56,7 +56,7 @@ func (wa *WhatsAppConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilit
 }
 
 func (wa *WhatsAppConnector) GetBridgeInfoVersion() (info, caps int) {
-	return 1, 12
+	return 1, 13
 }
 
 const WAMaxFileSize = 2000 * 1024 * 1024
@@ -83,6 +83,7 @@ var whatsappGroupCaps *event.RoomFeatures
 var whatsappDMCaps *event.RoomFeatures
 var whatsappCAGCaps *event.RoomFeatures
 var whatsappNoteToSelfCaps *event.RoomFeatures
+var whatsappBotCaps *event.RoomFeatures
 var initCapsOnce sync.Once
 
 func initCaps() {
@@ -220,6 +221,10 @@ func initCaps() {
 	whatsappNoteToSelfCaps.ID = capID() + "+self"
 	whatsappNoteToSelfCaps.BlockUser = false
 
+	whatsappBotCaps = ptr.Clone(whatsappDMCaps)
+	whatsappBotCaps.ID = capID() + "+bot"
+	whatsappBotCaps.BlockUser = false
+
 	whatsappGroupCaps = ptr.Clone(whatsappCaps)
 	whatsappGroupCaps.ID = capID() + "+group"
 	whatsappGroupCaps.Formatting = maps.Clone(whatsappCaps.Formatting)
@@ -239,6 +244,8 @@ func (wa *WhatsAppClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 	if portal.RoomType == database.RoomTypeDM {
 		if err == nil && wa.IsOwnJID(jid) {
 			return whatsappNoteToSelfCaps
+		} else if err == nil && jid.Server == types.BotServer {
+			return whatsappBotCaps
 		}
 		return whatsappDMCaps
 	} else if portal.RoomType == database.RoomTypeDefault && err == nil && jid.Server == types.GroupServer {
