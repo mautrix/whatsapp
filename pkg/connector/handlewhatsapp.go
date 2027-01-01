@@ -539,6 +539,10 @@ func (wa *WhatsAppClient) handleWAReceipt(ctx context.Context, evt *events.Recei
 	if evt.IsFromMe && evt.Sender.Device == 0 {
 		wa.phoneSeen(evt.Timestamp)
 	}
+	if (evt.Chat == types.StatusBroadcastJID && !wa.Main.Config.EnableStatusBroadcast) ||
+		(evt.Chat.Server == types.NewsletterServer && wa.disableNewsletter) {
+		return true
+	}
 	if !wa.ensureAltJIDs(ctx, &evt.MessageSource, true) {
 		return false
 	}

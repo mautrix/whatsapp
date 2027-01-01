@@ -127,6 +127,7 @@ func (wa *WhatsAppClient) reIDPhoneDMToLIDIfNeeded(ctx context.Context, pn types
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to re-ID phone DM to LID")
 			return false
 		}
+		wa.Main.unmigratedDMs.Remove(portalKey)
 	}
 	return true
 }
@@ -209,7 +210,7 @@ func (wa *WhatsAppConnector) migrateToLIDDMs(ctx context.Context) error {
 		if err != nil {
 			log.Warn().Err(err).Str("portal_id", string(key.ID)).Msg("Failed to parse portal ID")
 			continue
-		} else if pnJID.Server != types.DefaultUserServer {
+		} else if pnJID.Server != types.DefaultUserServer || pnJID == types.PSAJID || pnJID == types.MetaAIJID {
 			continue
 		}
 		lid, err := wa.DeviceStore.LIDMap.GetLIDForPN(ctx, pnJID)
