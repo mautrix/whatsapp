@@ -535,10 +535,24 @@ func (wa *WhatsAppClient) handleWAMediaRetry(ctx context.Context, evt *events.Me
 	return res.Success
 }
 
+func (wa *WhatsAppClient) storeMessageSourceLIDMappings(ctx context.Context, info *types.MessageSource) {
+	cli := wa.Client
+	if cli == nil {
+		return
+	}
+	if !info.SenderAlt.IsEmpty() {
+		cli.StoreLIDPNMapping(ctx, info.SenderAlt, info.Sender)
+	}
+	if !info.RecipientAlt.IsEmpty() {
+		cli.StoreLIDPNMapping(ctx, info.RecipientAlt, info.Chat)
+	}
+}
+
 func (wa *WhatsAppClient) handleWAReceipt(ctx context.Context, evt *events.Receipt) (success bool) {
 	if evt.IsFromMe && evt.Sender.Device == 0 {
 		wa.phoneSeen(evt.Timestamp)
 	}
+	wa.storeMessageSourceLIDMappings(ctx, &evt.MessageSource)
 	if !wa.ensureAltJIDs(ctx, &evt.MessageSource, true) {
 		return false
 	}
@@ -605,6 +619,7 @@ func (wa *WhatsAppClient) handleWAReceipt(ctx context.Context, evt *events.Recei
 }
 
 func (wa *WhatsAppClient) handleWAChatPresence(ctx context.Context, evt *events.ChatPresence) {
+	wa.storeMessageSourceLIDMappings(ctx, &evt.MessageSource)
 	if evt.Chat.Server == types.DefaultUserServer && evt.Sender.ToNonAD() == evt.Chat {
 		if evt.SenderAlt.IsEmpty() {
 			evt.SenderAlt, _ = wa.GetStore().LIDs.GetLIDForPN(ctx, evt.Sender)

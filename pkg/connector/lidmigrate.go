@@ -127,6 +127,7 @@ func (wa *WhatsAppClient) reIDPhoneDMToLIDIfNeeded(ctx context.Context, pn types
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to re-ID phone DM to LID")
 			return false
 		}
+		wa.Main.unmigratedDMs.Remove(portalKey)
 	}
 	return true
 }
