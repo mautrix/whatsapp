@@ -420,6 +420,11 @@ func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, msg 
 		return unknownPart, msg.GetContextInfo()
 	}
 	content := format.RenderMarkdown(body.String(), true, false)
+	if unifiedFallback != nil {
+		for k, v := range unifiedFallback.Extra {
+			unknownPart.Extra[k] = v
+		}
+	}
 	return &bridgev2.ConvertedMessagePart{
 		Type:    event.EventMessage,
 		Content: &content,
