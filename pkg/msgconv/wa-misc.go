@@ -395,8 +395,14 @@ func (mc *MessageConverter) convertKeepInChatMessage(ctx context.Context, msg *w
 }
 
 func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, msg *waE2E.AIRichResponseMessage, fullMsg *waE2E.Message) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
-	if msg.GetUnifiedResponse() != nil {
-		return mc.convertUnifiedRichResponseMessage(ctx, msg.GetUnifiedResponse().GetData()), msg.GetContextInfo()
+	var unifiedFallback *bridgev2.ConvertedMessagePart
+	data := msg.GetUnifiedResponse().GetData()
+	if len(data) > 0 {
+		part, ok := mc.convertUnifiedRichResponseMessage(ctx, data)
+		if ok {
+			return part, msg.GetContextInfo()
+		}
+		unifiedFallback = part
 	}
 	var body strings.Builder
 	for i, submsg := range msg.GetSubmessages() {
@@ -407,15 +413,29 @@ func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, msg 
 			body.WriteString(submsg.GetMessageText())
 		}
 	}
-	unknownPart, _ := mc.convertUnknownMessage(ctx, fullMsg)
 	if body.Len() == 0 {
+		if unifiedFallback != nil {
+			return unifiedFallback, msg.GetContextInfo()
+		}
+		unknownPart, _ := mc.convertUnknownMessage(ctx, fullMsg)
 		return unknownPart, msg.GetContextInfo()
 	}
 	content := format.RenderMarkdown(body.String(), true, false)
+	var extra map[string]any
+	if unifiedFallback != nil {
+		extra = unifiedFallback.Extra
+		if len(data)+len(content.Body)+len(content.FormattedBody) > 40000 {
+			delete(extra, "fi.mau.whatsapp.rich_message")
+			delete(extra, "fi.mau.whatsapp.non_json_rich_message")
+		}
+	} else {
+		unknownPart, _ := mc.convertUnknownMessage(ctx, fullMsg)
+		extra = unknownPart.Extra
+	}
 	return &bridgev2.ConvertedMessagePart{
 		Type:    event.EventMessage,
 		Content: &content,
-		Extra:   unknownPart.Extra,
+		Extra:   extra,
 	}, msg.GetContextInfo()
 }
 
