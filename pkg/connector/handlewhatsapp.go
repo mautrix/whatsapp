@@ -911,6 +911,7 @@ func (wa *WhatsAppClient) handleWAGroupInfoChange(ctx context.Context, evt *even
 		return true
 	}
 	eventMeta.CreatePortal = slices.ContainsFunc(evt.Join, wa.IsOwnJID)
+	eventMeta.OnlyExisting = !eventMeta.CreatePortal
 	return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
 		EventMeta:      eventMeta,
 		ChatInfoChange: change,
