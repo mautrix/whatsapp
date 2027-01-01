@@ -387,7 +387,9 @@ func (wa *WhatsAppClient) wrapGroupInfo(ctx context.Context, info *types.GroupIn
 
 func (wa *WhatsAppClient) wrapGroupInfoChange(ctx context.Context, evt *events.GroupInfo) *bridgev2.ChatInfoChange {
 	var changes *bridgev2.ChatInfo
-	if evt.Name != nil || evt.Topic != nil || evt.Ephemeral != nil || evt.Unlink != nil || evt.Link != nil {
+	hasParentUnlink := evt.Unlink != nil && evt.Unlink.Type == types.GroupLinkChangeTypeParent
+	hasParentLink := evt.Link != nil && evt.Link.Type == types.GroupLinkChangeTypeParent
+	if evt.Name != nil || evt.Topic != nil || evt.Ephemeral != nil || hasParentUnlink || hasParentLink {
 		changes = &bridgev2.ChatInfo{}
 		if evt.Name != nil {
 			changes.Name = &evt.Name.Name
@@ -405,16 +407,16 @@ func (wa *WhatsAppClient) wrapGroupInfoChange(ctx context.Context, evt *events.G
 				changes.Disappear = &database.DisappearingSetting{}
 			}
 		}
-		if evt.Unlink != nil {
+		if hasParentUnlink {
 			// TODO ensure this doesn't race with link to a new group?
 			changes.ParentID = ptr.Ptr(networkid.PortalID(""))
 		}
-		if evt.Link != nil && evt.Link.Type == types.GroupLinkChangeTypeParent {
+		if hasParentLink {
 			changes.ParentID = ptr.Ptr(waid.MakePortalID(evt.Link.Group.JID))
 		}
 	}
 	var memberChanges *bridgev2.ChatMemberList
-	if evt.Join != nil || evt.Leave != nil || evt.Promote != nil || evt.Demote != nil {
+	if len(evt.Join) > 0 || len(evt.Leave) > 0 || len(evt.Promote) > 0 || len(evt.Demote) > 0 {
 		memberChanges = &bridgev2.ChatMemberList{
 			MemberMap: make(map[networkid.UserID]bridgev2.ChatMember),
 		}
@@ -469,6 +471,9 @@ func (wa *WhatsAppClient) wrapGroupInfoChange(ctx context.Context, evt *events.G
 			memberChanges.PowerLevels.Events[event.StateRoomAvatar] = metaChangePL
 			memberChanges.PowerLevels.Events[event.StateTopic] = metaChangePL
 		}
+	}
+	if changes == nil && memberChanges == nil {
+		return nil
 	}
 	return &bridgev2.ChatInfoChange{
 		ChatInfo:      changes,
