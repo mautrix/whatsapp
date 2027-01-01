@@ -328,6 +328,7 @@ func (wa *WhatsAppClient) wrapGroupInfo(ctx context.Context, info *types.GroupIn
 					event.StateBeeperDisappearingTimer: metaChangePL,
 				},
 			},
+			ExcludeChangesFromTimeline: true,
 		},
 		ExcludeChangesFromTimeline: true,
 		Disappear: &database.DisappearingSetting{
