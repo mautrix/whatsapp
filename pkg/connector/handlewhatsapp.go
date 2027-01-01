@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -893,11 +894,10 @@ func (wa *WhatsAppClient) handleWAPictureUpdate(ctx context.Context, evt *events
 
 func (wa *WhatsAppClient) handleWAGroupInfoChange(ctx context.Context, evt *events.GroupInfo) bool {
 	eventMeta := simplevent.EventMeta{
-		Type:         bridgev2.RemoteEventChatInfoChange,
-		LogContext:   nil,
-		PortalKey:    wa.makeWAPortalKey(evt.JID),
-		CreatePortal: true,
-		Timestamp:    evt.Timestamp,
+		Type:       bridgev2.RemoteEventChatInfoChange,
+		LogContext: nil,
+		PortalKey:  wa.makeWAPortalKey(evt.JID),
+		Timestamp:  evt.Timestamp,
 	}
 	if evt.Sender != nil {
 		eventMeta.Sender = wa.makeEventSender(ctx, *evt.Sender)
@@ -905,12 +905,16 @@ func (wa *WhatsAppClient) handleWAGroupInfoChange(ctx context.Context, evt *even
 	if evt.Delete != nil {
 		eventMeta.Type = bridgev2.RemoteEventChatDelete
 		return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatDelete{EventMeta: eventMeta}).Success
-	} else {
-		return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
-			EventMeta:      eventMeta,
-			ChatInfoChange: wa.wrapGroupInfoChange(ctx, evt),
-		}).Success
 	}
+	change := wa.wrapGroupInfoChange(ctx, evt)
+	if change == nil {
+		return true
+	}
+	eventMeta.CreatePortal = slices.ContainsFunc(evt.Join, wa.IsOwnJID)
+	return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
+		EventMeta:      eventMeta,
+		ChatInfoChange: change,
+	}).Success
 }
 
 func (wa *WhatsAppClient) handleWAJoinedGroup(ctx context.Context, evt *events.JoinedGroup) bool {
