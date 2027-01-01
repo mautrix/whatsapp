@@ -35,7 +35,7 @@ import (
 	"maunium.net/go/mautrix/format/mdext"
 )
 
-func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Context, data []byte) *bridgev2.ConvertedMessagePart {
+func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Context, data []byte) (*bridgev2.ConvertedMessagePart, bool) {
 	extra := map[string]any{}
 	_, canonicalErr := canonicaljson.Marshal(json.RawMessage(data))
 	if canonicalErr == nil && len(data) < 24*1024 {
@@ -66,7 +66,7 @@ func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Contex
 				Body:    "Unknown message type, please view it on the WhatsApp app",
 			},
 			Extra: extra,
-		}
+		}, false
 	}
 	content := format.HTMLToContent(htmlBuf.String())
 	if len(data)+len(content.Body)+len(content.FormattedBody) > 40000 {
@@ -78,7 +78,7 @@ func (mc *MessageConverter) convertUnifiedRichResponseMessage(ctx context.Contex
 		Type:    event.EventMessage,
 		Content: &content,
 		Extra:   extra,
-	}
+	}, true
 }
 
 const maxRichResponseSpacing = 4

@@ -395,8 +395,13 @@ func (mc *MessageConverter) convertKeepInChatMessage(ctx context.Context, msg *w
 }
 
 func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, msg *waE2E.AIRichResponseMessage, fullMsg *waE2E.Message) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
-	if msg.GetUnifiedResponse() != nil {
-		return mc.convertUnifiedRichResponseMessage(ctx, msg.GetUnifiedResponse().GetData()), msg.GetContextInfo()
+	var unifiedFallback *bridgev2.ConvertedMessagePart
+	if data := msg.GetUnifiedResponse().GetData(); len(data) > 0 {
+		part, ok := mc.convertUnifiedRichResponseMessage(ctx, data)
+		if ok {
+			return part, msg.GetContextInfo()
+		}
+		unifiedFallback = part
 	}
 	var body strings.Builder
 	for i, submsg := range msg.GetSubmessages() {
@@ -409,6 +414,9 @@ func (mc *MessageConverter) convertRichResponseMessage(ctx context.Context, msg 
 	}
 	unknownPart, _ := mc.convertUnknownMessage(ctx, fullMsg)
 	if body.Len() == 0 {
+		if unifiedFallback != nil {
+			return unifiedFallback, msg.GetContextInfo()
+		}
 		return unknownPart, msg.GetContextInfo()
 	}
 	content := format.RenderMarkdown(body.String(), true, false)
