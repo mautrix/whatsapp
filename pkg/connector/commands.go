@@ -349,6 +349,9 @@ func fnJoin(ce *commands.Event) {
 		if err != nil {
 			ce.Reply("Failed to get channel info: %v", err)
 			return
+		} else if info == nil || info.ID.IsEmpty() {
+			ce.Reply("Channel doesn't exist")
+			return
 		}
 		err = wa.Client.FollowNewsletter(ce.Ctx, info.ID)
 		if err != nil {
