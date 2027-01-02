@@ -704,15 +704,12 @@ func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string,
 				}
 			}
 		}
-		if hasUnknownAudio && bestAudio != nil {
-			if videoStream != nil {
-				mapArgs = append(mapArgs, "-map", fmt.Sprintf("0:%d", videoStream.Index))
-			}
-			mapArgs = append(mapArgs, "-map", fmt.Sprintf("0:%d", bestAudio.Index))
+		if hasUnknownAudio && videoStream != nil && bestAudio != nil {
+			mapArgs = append(mapArgs, "-map", fmt.Sprintf("0:%d", videoStream.Index), "-map", fmt.Sprintf("0:%d", bestAudio.Index))
 		}
 		if isAllowedType {
 			if len(mapArgs) > 0 {
-				videoSupported = videoStream == nil || videoStream.CodecName == "h264"
+				videoSupported = videoStream.CodecName == "h264"
 				audioSupported = bestAudio.CodecName == "aac"
 				videoNeedsRemux = true
 			} else {
