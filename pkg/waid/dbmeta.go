@@ -20,8 +20,6 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/json"
-	"fmt"
-	"strings"
 	"time"
 
 	"go.mau.fi/util/exerrors"
@@ -69,66 +67,11 @@ func (m *UserLoginMetadata) GeneratePushKeys() {
 	}
 }
 
-func parseFixedOffsetTimezone(tz string) *time.Location {
-	rest, ok := strings.CutPrefix(tz, "GMT")
-	if !ok {
-		return nil
-	}
-	for _, layout := range []string{"-07:00", "-0700", "-07"} {
-		t, err := time.Parse(layout, rest)
-		if err != nil {
-			continue
-		}
-		_, offset := t.Zone()
-		if offset <= -24*3600 || offset >= 24*3600 {
-			return nil
-		}
-		if layout != "-07" && rest[len(rest)-2] > '5' {
-			return nil
-		}
-		return time.FixedZone(tz, offset)
-	}
-	return nil
-}
-
-func IsValidTimezoneSyntax(tz string) bool {
-	if len(tz) == 0 || len(tz) > 64 || tz == "Local" || strings.HasPrefix(tz, "/") || strings.HasSuffix(tz, "/") || strings.Contains(tz, "//") || strings.Contains(tz, "..") {
-		return false
-	}
-	if parseFixedOffsetTimezone(tz) != nil {
-		return true
-	}
-	for i := 0; i < len(tz); i++ {
-		c := tz[i]
-		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-' || c == '+') {
-			return false
-		}
-	}
-	return true
-}
-
-func parseTimezone(tz string) (*time.Location, error) {
-	if tz == "" {
-		return nil, nil
-	}
-	if !IsValidTimezoneSyntax(tz) {
-		return nil, fmt.Errorf("invalid timezone %q", tz)
-	}
-	loc, err := time.LoadLocation(tz)
-	if err == nil {
-		return loc, nil
-	}
-	if fixed := parseFixedOffsetTimezone(tz); fixed != nil {
-		return fixed, nil
-	}
-	return nil, err
-}
-
 func (m *UserLoginMetadata) LoadTimezone() (*time.Location, error) {
 	if m == nil || m.Timezone == "" {
 		return nil, nil
 	}
-	return parseTimezone(m.Timezone)
+	return time.LoadLocation(m.Timezone)
 }
 
 type MessageErrorType string

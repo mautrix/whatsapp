@@ -169,11 +169,7 @@ func (mc *MessageConverter) messageHistoryNoticeLocation(ctx context.Context) (*
 		meta, _ := login.Metadata.(*waid.UserLoginMetadata)
 		loc, err := meta.LoadTimezone()
 		if err != nil {
-			level := zerolog.ErrorLevel
-			if !waid.IsValidTimezoneSyntax(meta.Timezone) {
-				level = zerolog.DebugLevel
-			}
-			zerolog.Ctx(ctx).WithLevel(level).Err(err).Str("timezone", meta.Timezone).Msg("Failed to load user timezone for message history notice")
+			zerolog.Ctx(ctx).Warn().Err(err).Str("timezone", meta.Timezone).Msg("Failed to load user timezone for message history notice")
 		} else if loc != nil {
 			return loc, true
 		}
