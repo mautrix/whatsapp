@@ -38,8 +38,10 @@ func (wa *WhatsAppClient) EnqueueGhostResync(ghost *bridgev2.Ghost) {
 		return
 	}
 	wa.resyncQueueLock.Lock()
-	if _, exists := wa.resyncQueue[jid]; !exists {
-		wa.resyncQueue[jid] = resyncQueueItem{ghost: ghost}
+	item := wa.resyncQueue[jid]
+	if item.ghost == nil {
+		item.ghost = ghost
+		wa.resyncQueue[jid] = item
 		nextResyncIn := time.Until(wa.nextResync).String()
 		if wa.nextResync.IsZero() {
 			nextResyncIn = "never"
@@ -62,8 +64,10 @@ func (wa *WhatsAppClient) EnqueuePortalResync(portal *bridgev2.Portal, allowDM b
 		return
 	}
 	wa.resyncQueueLock.Lock()
-	if _, exists := wa.resyncQueue[jid]; !exists {
-		wa.resyncQueue[jid] = resyncQueueItem{portal: portal}
+	item := wa.resyncQueue[jid]
+	if item.portal == nil {
+		item.portal = portal
+		wa.resyncQueue[jid] = item
 		wa.UserLogin.Log.Debug().
 			Stringer("jid", jid).
 			Stringer("next_resync_in", time.Until(wa.nextResync)).
@@ -121,25 +125,27 @@ func (wa *WhatsAppClient) doGhostResync(ctx context.Context, queue map[types.JID
 	var portals []*bridgev2.Portal
 	selectedGhosts := make(map[types.JID]*bridgev2.Ghost)
 	for jid, item := range queue {
-		var lastSync time.Time
-		unknownAvatar := false
 		if item.ghost != nil {
-			lastSync = item.ghost.Metadata.(*waid.GhostMetadata).LastSync.Time
-			unknownAvatar = item.ghost.AvatarID == ""
-		} else if item.portal != nil {
-			lastSync = item.portal.Metadata.(*waid.PortalMetadata).LastSync.Time
+			lastSync := item.ghost.Metadata.(*waid.GhostMetadata).LastSync.Time
+			if item.ghost.AvatarID != "" && lastSync.Add(ResyncMinInterval).After(time.Now()) {
+				log.Debug().
+					Stringer("jid", jid).
+					Time("last_sync", lastSync).
+					Msg("Not resyncing ghost, last sync was too recent")
+			} else {
+				selectedGhosts[jid] = item.ghost
+			}
 		}
-		if !unknownAvatar && lastSync.Add(ResyncMinInterval).After(time.Now()) {
-			log.Debug().
-				Stringer("jid", jid).
-				Time("last_sync", lastSync).
-				Msg("Not resyncing, last sync was too recent")
-			continue
-		}
-		if item.ghost != nil {
-			selectedGhosts[jid] = item.ghost
-		} else if item.portal != nil {
-			portals = append(portals, item.portal)
+		if item.portal != nil {
+			lastSync := item.portal.Metadata.(*waid.PortalMetadata).LastSync.Time
+			if lastSync.Add(ResyncMinInterval).After(time.Now()) {
+				log.Debug().
+					Stringer("jid", jid).
+					Time("last_sync", lastSync).
+					Msg("Not resyncing portal, last sync was too recent")
+			} else {
+				portals = append(portals, item.portal)
+			}
 		}
 	}
 	for jid, ghost := range selectedGhosts {
