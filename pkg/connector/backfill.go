@@ -1335,6 +1335,7 @@ func (wa *WhatsAppClient) convertHistorySyncMessage(
 		if sender.IsEmpty() {
 			continue
 		}
+		sender = wa.maybeConvertJIDToLID(ctx, sender.ToNonAD())
 		wrapped.Reactions = append(wrapped.Reactions, &bridgev2.BackfillReaction{
 			TargetPart: ptr.Ptr(networkid.PartID("")),
 			Timestamp:  time.UnixMilli(reaction.GetSenderTimestampMS()),
