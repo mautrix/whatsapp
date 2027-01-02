@@ -552,18 +552,18 @@ func (wa *WhatsAppClient) wrapNewsletterInfo(ctx context.Context, info *types.Ne
 	}
 	avatar := &bridgev2.Avatar{}
 	// TODO direct media for newsletter avatars
-	if info.ThreadMeta.Picture != nil {
+	if info.ThreadMeta.Picture != nil && info.ThreadMeta.Picture.ID != "" && info.ThreadMeta.Picture.DirectPath != "" {
 		avatar.ID = networkid.AvatarID(info.ThreadMeta.Picture.ID)
 		avatar.Get = func(ctx context.Context) ([]byte, error) {
 			return wa.Client.DownloadMediaWithOnlyPath(ctx, info.ThreadMeta.Picture.DirectPath)
 		}
-	} else if info.ThreadMeta.Preview.ID != "" {
+	} else if info.ThreadMeta.Preview.ID != "" && info.ThreadMeta.Preview.DirectPath != "" {
 		avatar.ID = networkid.AvatarID(info.ThreadMeta.Preview.ID)
 		avatar.Get = func(ctx context.Context) ([]byte, error) {
 			meta, err := wa.Client.GetNewsletterInfo(ctx, info.ID)
 			if err != nil {
 				return nil, fmt.Errorf("failed to fetch full res avatar info: %w", err)
-			} else if meta.ThreadMeta.Picture == nil {
+			} else if meta.ThreadMeta.Picture == nil || meta.ThreadMeta.Picture.DirectPath == "" {
 				return nil, fmt.Errorf("full res avatar info is missing")
 			}
 			return wa.Client.DownloadMediaWithOnlyPath(ctx, meta.ThreadMeta.Picture.DirectPath)
