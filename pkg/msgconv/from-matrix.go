@@ -650,6 +650,46 @@ func convertToWebP(file *os.File) (int, error) {
 	return size, nil
 }
 
+func isDecodableVideoStream(stream *ffmpeg.Stream) bool {
+	return stream.CodecType == "video" &&
+		stream.Disposition.AttachedPic == 0 &&
+		stream.CodecName != "" &&
+		stream.PixFmt != ""
+}
+
+func isDecodableAudioStream(stream *ffmpeg.Stream) bool {
+	return stream.CodecType == "audio" &&
+		stream.CodecName != "" &&
+		stream.SampleFormat != ""
+}
+
+func selectDecodableStreams(streams []*ffmpeg.Stream) (videoStream, bestAudio *ffmpeg.Stream, hasUndecodableAudio bool) {
+	for _, stream := range streams {
+		switch stream.CodecType {
+		case "video":
+			if !isDecodableVideoStream(stream) {
+				continue
+			}
+			if videoStream == nil ||
+				(videoStream.Disposition.Default == 0 && stream.Disposition.Default != 0) ||
+				(videoStream.Disposition.Default == stream.Disposition.Default && stream.Width*stream.Height > videoStream.Width*videoStream.Height) {
+				videoStream = stream
+			}
+		case "audio":
+			if !isDecodableAudioStream(stream) {
+				hasUndecodableAudio = true
+				continue
+			}
+			if bestAudio == nil ||
+				(bestAudio.Disposition.Default == 0 && stream.Disposition.Default != 0) ||
+				(bestAudio.Disposition.Default == stream.Disposition.Default && bestAudio.CodecName != "aac" && stream.CodecName == "aac") {
+				bestAudio = stream
+			}
+		}
+	}
+	return
+}
+
 func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string, error) {
 	trimmedMime := exmime.Trim(mime)
 	isAllowedType := trimmedMime == "video/mp4" || trimmedMime == "video/3gpp"
@@ -663,31 +703,51 @@ func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string,
 	if demuxer == "" {
 		return "", fmt.Errorf("%w %s in video message", bridgev2.ErrUnsupportedMediaType, mime)
 	}
+	if isAllowedType && !ffmpeg.ProbeSupported() {
+		return "", nil
+	}
 	log := zerolog.Ctx(ctx)
 	var videoSupported, videoNeedsRemux, audioSupported bool
-	if isAllowedType {
-		if !ffmpeg.ProbeSupported() {
-			return "", nil
-		}
-		probe, err := ffmpeg.Probe(ctx, file.Name())
+	var mapArgs []string
+	var probe *ffmpeg.ProbeResult
+	if ffmpeg.ProbeSupported() && (isAllowedType || demuxer == "mp4" || demuxer == "mov" || demuxer == "3g2") {
+		var err error
+		probe, err = ffmpeg.Probe(ctx, file.Name())
 		if err != nil {
-			log.Warn().Err(err).Msg("Failed to probe video, sending it as-is")
-			return "", nil
-		}
-		videoSupported = !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
-			return stream.CodecType == "video" && stream.Disposition.AttachedPic == 0 && stream.CodecName != "h264"
-		})
-		audioSupported = !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
-			return stream.CodecType == "audio" && stream.CodecName != "aac"
-		})
-		if videoSupported {
-			stat, err := file.Stat()
-			if err != nil {
+			if isAllowedType {
+				log.Warn().Err(err).Msg("Failed to probe video, sending it as-is")
 				return "", nil
 			}
-			videoNeedsRemux, err = mp4NeedsRemux(file, stat.Size())
-			if err != nil {
-				log.Warn().Err(err).Msg("Failed to check if mp4 needs remuxing")
+			log.Warn().Err(err).Msg("Failed to probe video before converting")
+		}
+	}
+	if probe != nil {
+		videoStream, bestAudio, hasUndecodableAudio := selectDecodableStreams(probe.Streams)
+		if hasUndecodableAudio && videoStream != nil && bestAudio != nil {
+			mapArgs = []string{"-map", fmt.Sprintf("0:%d", videoStream.Index), "-map", fmt.Sprintf("0:%d", bestAudio.Index)}
+		}
+		if isAllowedType {
+			if len(mapArgs) > 0 {
+				videoSupported = videoStream.CodecName == "h264"
+				audioSupported = bestAudio.CodecName == "aac"
+				videoNeedsRemux = true
+			} else {
+				videoSupported = !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
+					return stream.CodecType == "video" && stream.Disposition.AttachedPic == 0 && stream.CodecName != "h264"
+				})
+				audioSupported = !slices.ContainsFunc(probe.Streams, func(stream *ffmpeg.Stream) bool {
+					return stream.CodecType == "audio" && stream.CodecName != "aac"
+				})
+				if videoSupported {
+					stat, err := file.Stat()
+					if err != nil {
+						return "", nil
+					}
+					videoNeedsRemux, err = mp4NeedsRemux(file, stat.Size())
+					if err != nil {
+						log.Warn().Err(err).Msg("Failed to check if mp4 needs remuxing")
+					}
+				}
 			}
 		}
 	}
@@ -705,7 +765,7 @@ func convertVideoToMP4(ctx context.Context, file *os.File, mime string) (string,
 	if !audioSupported {
 		audioCodec = "aac"
 	}
-	outputArgs := append(videoArgs, "-c:a", audioCodec, "-movflags", "+faststart")
+	outputArgs := slices.Concat(mapArgs, videoArgs, []string{"-c:a", audioCodec, "-movflags", "+faststart"})
 	outputPath, err := ffmpeg.ConvertPath(ctx, file.Name(), ".mp4", []string{"-f", demuxer}, outputArgs, false)
 	if err != nil {
 		return "", fmt.Errorf("%w (%s to mp4): %w", bridgev2.ErrMediaConvertFailed, demuxer, err)
