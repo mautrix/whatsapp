@@ -159,7 +159,7 @@ func (mc *MessageConverter) formatMessageHistoryNoticeReceivers(ctx context.Cont
 	return receiverText
 }
 
-func (mc *MessageConverter) messageHistoryNoticeLocation(ctx context.Context) *time.Location {
+func (mc *MessageConverter) messageHistoryNoticeLocation(ctx context.Context) (*time.Location, bool) {
 	portal := getPortal(ctx)
 	loginID := portal.Receiver
 	if loginID == "" {
@@ -169,12 +169,16 @@ func (mc *MessageConverter) messageHistoryNoticeLocation(ctx context.Context) *t
 		meta, _ := login.Metadata.(*waid.UserLoginMetadata)
 		loc, err := meta.LoadTimezone()
 		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Str("timezone", meta.Timezone).Msg("Failed to load user timezone for message history notice")
+			level := zerolog.ErrorLevel
+			if !waid.IsValidTimezoneSyntax(meta.Timezone) {
+				level = zerolog.DebugLevel
+			}
+			zerolog.Ctx(ctx).WithLevel(level).Err(err).Str("timezone", meta.Timezone).Msg("Failed to load user timezone for message history notice")
 		} else if loc != nil {
-			return loc
+			return loc, true
 		}
 	}
-	return time.Local
+	return time.Local, false
 }
 
 func (mc *MessageConverter) convertMessageHistoryNotice(ctx context.Context, info *types.MessageInfo, msg *waE2E.MessageHistoryNotice) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
@@ -193,8 +197,13 @@ func (mc *MessageConverter) convertMessageHistoryNotice(ctx context.Context, inf
 		body = fmt.Sprintf("%s (%d %s)", body, count, messageWord)
 	}
 	if metadata != nil && metadata.OldestMessageTimestampInWindow != nil {
-		oldestTS := time.Unix(metadata.GetOldestMessageTimestampInWindow(), 0).In(mc.messageHistoryNoticeLocation(ctx))
-		body = fmt.Sprintf("%s, starting %s", body, oldestTS.Format("Jan 2, 2006 at 3:04 PM"))
+		loc, hasUserTz := mc.messageHistoryNoticeLocation(ctx)
+		oldestTS := time.Unix(metadata.GetOldestMessageTimestampInWindow(), 0).In(loc)
+		timeFormat := "Jan 2, 2006 at 3:04 PM"
+		if !hasUserTz {
+			timeFormat = "Jan 2, 2006 at 3:04 PM MST"
+		}
+		body = fmt.Sprintf("%s, starting %s", body, oldestTS.Format(timeFormat))
 	}
 	body += "."
 

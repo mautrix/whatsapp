@@ -73,7 +73,7 @@ func (wa *WhatsAppClient) mediaRequestLoop(ctx context.Context) {
 	userTz, err := wa.UserLogin.Metadata.(*waid.UserLoginMetadata).LoadTimezone()
 	var startIn time.Duration
 	if err == nil && userTz != nil {
-		now := time.Now()
+		now := time.Now().In(userTz)
 		startAt := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, userTz)
 		startAt = startAt.Add(time.Duration(wa.Main.Config.HistorySync.MediaRequests.RequestLocalTime) * time.Minute)
 		if startAt.Before(now) {

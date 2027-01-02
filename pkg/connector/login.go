@@ -180,6 +180,11 @@ func (wl *WALogin) StartWithParams(ctx context.Context, params bridgev2.LoginSta
 		wl.ClientTunnel = true
 	}
 
+	if wl.Timezone == "" && params.Override != nil {
+		if oldMeta, ok := params.Override.Metadata.(*waid.UserLoginMetadata); ok && waid.IsValidTimezoneSyntax(oldMeta.Timezone) {
+			wl.Timezone = oldMeta.Timezone
+		}
+	}
 	if wl.PhoneCode {
 		if params.Override != nil {
 			phoneNumber := fmt.Sprintf("+%s", params.Override.ID)
@@ -474,6 +479,10 @@ func (wl *WALogin) onLoginComplete(ctx context.Context) (*bridgev2.LoginStep, er
 		return nil, fmt.Errorf("timed out waiting for 515: %w", err)
 	}
 
+	tz := wl.Timezone
+	if !waid.IsValidTimezoneSyntax(tz) {
+		tz = ""
+	}
 	newLoginID := waid.MakeUserLoginID(wl.LoginSuccess.ID)
 	ul, err := wl.User.NewLogin(ctx, &database.UserLogin{
 		ID:         newLoginID,
@@ -485,7 +494,7 @@ func (wl *WALogin) onLoginComplete(ctx context.Context) (*bridgev2.LoginStep, er
 		Metadata: &waid.UserLoginMetadata{
 			WADeviceID: wl.LoginSuccess.ID.Device,
 			LoggedInAt: jsontime.UnixNow(),
-			Timezone:   wl.Timezone,
+			Timezone:   tz,
 
 			HistorySyncPortalsNeedCreating: true,
 			WASAResynced:                   true,
